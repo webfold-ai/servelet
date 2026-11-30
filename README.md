@@ -1,5 +1,7 @@
 # servelet
 
+![servelet](assets/social-card.png)
+
 A set of small Rust crates for building an HTTP server. Each crate does one job. You take only the ones you need.
 
 ## Status
