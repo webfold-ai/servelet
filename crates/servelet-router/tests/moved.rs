@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use servelet_core::{Extensions, Method, Request, Response, StatusCode};
+use servelet_core::{Extensions, HeaderValue, Method, Request, Response, StatusCode};
 use servelet_router::{BoxHandler, PathParams, Router};
 
 #[tokio::test]
@@ -227,7 +227,7 @@ async fn router_layer_wraps_every_handler() {
         .layer(|inner: BoxHandler| -> BoxHandler {
             Arc::new(move |req| {
                 let inner = inner.clone();
-                Box::pin(async move { inner(req).await.with_header("x-middleware", "ran") })
+                Box::pin(async move { inner(req).await.with_header("x-middleware", HeaderValue::from_static("ran")) })
             })
         });
 

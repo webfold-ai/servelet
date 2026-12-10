@@ -39,7 +39,7 @@ mod moved {
     fn connection_info_prefers_forwarded_for_first_hop() {
         let req = Request::new(Method::GET, "/".parse().unwrap())
             .with_peer_addr("10.0.0.1:8080".parse().unwrap())
-            .with_header("x-forwarded-for", "198.51.100.9, 10.0.0.1");
+            .with_header("x-forwarded-for", HeaderValue::from_static("198.51.100.9, 10.0.0.1"));
         let info = req.connection_info();
         assert_eq!(info.peer_addr(), Some("10.0.0.1"));
         assert_eq!(info.realip_remote_addr(), Some("198.51.100.9"));
@@ -82,9 +82,9 @@ mod moved {
         assert_eq!(uri.path_and_query(), "/a?b=c");
 
         let mut headers = HeaderMap::new();
-        headers.insert(header::USER_AGENT, "sanguine");
-        headers.append(header::ACCEPT, "text/plain");
-        headers.append(header::ACCEPT, "application/json");
+        headers.insert(header::USER_AGENT, HeaderValue::from_static("sanguine"));
+        headers.append(header::ACCEPT, HeaderValue::from_static("text/plain"));
+        headers.append(header::ACCEPT, HeaderValue::from_static("application/json"));
         assert_eq!(
             headers.get(header::USER_AGENT).unwrap().to_str().unwrap(),
             "sanguine"
@@ -135,7 +135,7 @@ fn core_is_pure_data_and_names_no_async_runtime() {
     // usable from a plain synchronous function with no executor in scope at all.
     fn build_and_read_without_an_executor() -> String {
         let mut req = Request::new(Method::POST, "http://h:1/p?q=1".parse().unwrap());
-        req.headers_mut().insert(header::CONTENT_TYPE, "text/plain");
+        req.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
         req.extensions_mut().insert(7u32);
         let resp = Response::ok(req.with_body("hi").into_body());
         String::from_utf8(resp.body.clone()).unwrap()

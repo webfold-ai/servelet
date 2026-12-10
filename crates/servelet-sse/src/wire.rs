@@ -2,7 +2,7 @@
 // (lines 1-16). Nothing is re-declared or renamed.
 use tokio::io::AsyncWriteExt;
 
-use servelet_core::{header, status_reason, Response, Result};
+use servelet_core::{header, status_reason, HeaderValue, Response, Result};
 use servelet_h1::write_chunk;
 
 
@@ -17,8 +17,8 @@ pub(crate) async fn write_sse_response<W: AsyncWriteExt + Unpin>(
     mut response: Response,
     sse_body: crate::sse::SseBody,
 ) -> Result<()> {
-    response.headers.insert(header::TRANSFER_ENCODING, "chunked");
-    response.headers.insert(header::CONNECTION, "close");
+    response.headers.insert(header::TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+    response.headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
 
     let mut head = Vec::with_capacity(256);
     head.extend_from_slice(

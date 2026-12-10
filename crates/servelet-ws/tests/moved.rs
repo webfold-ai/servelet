@@ -3,7 +3,7 @@
 //! biota's `mod tests` said `use super::*` inside one crate, this is a separate crate. Two of
 //! the five bind a real local socket and speak real frames over it.
 
-use servelet_core::{Method, Request};
+use servelet_core::{HeaderValue, Method, Request};
 use servelet_ws::{accept, base64_encode, compute_accept_key, connect, sha1, Message};
 
 /// SHA-1 against known test vectors (FIPS 180-1) — proves the hand-rolled implementation is
@@ -60,7 +60,10 @@ async fn websocket_handshake_and_frames_round_trip_over_real_tcp() {
         let mut req = Request::new(Method::GET, "/ws".parse().unwrap());
         for line in &request_lines[1..] {
             if let Some((k, v)) = line.split_once(':') {
-                req = req.with_header(k.trim().to_string(), v.trim().to_string());
+                req = req.with_header(
+                    k.trim().to_string(),
+                    HeaderValue::try_from(v.trim()).expect("test handshake header"),
+                );
             }
         }
         let mut ws = accept(stream, &req, Vec::new()).await.unwrap();
@@ -104,7 +107,10 @@ async fn websocket_ping_gets_automatic_pong() {
         let mut req = Request::new(Method::GET, "/ws".parse().unwrap());
         for line in &request_lines[1..] {
             if let Some((k, v)) = line.split_once(':') {
-                req = req.with_header(k.trim().to_string(), v.trim().to_string());
+                req = req.with_header(
+                    k.trim().to_string(),
+                    HeaderValue::try_from(v.trim()).expect("test handshake header"),
+                );
             }
         }
         let mut ws = accept(stream, &req, Vec::new()).await.unwrap();
