@@ -444,10 +444,10 @@ pub async fn write_response<W: AsyncWriteExt + Unpin>(
     if !response.headers.contains_key(header::CONTENT_LENGTH) {
         response
             .headers
-            .insert(header::CONTENT_LENGTH, response.body.len().to_string());
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(response.body.len()));
     }
     if response.version != Version::HTTP_10 && !response.headers.contains_key(header::CONNECTION) {
-        response.headers.insert(header::CONNECTION, "keep-alive");
+        response.headers.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
     }
 
     // One buffer, one write — a status line + N header lines + body as separate write_all calls
@@ -505,8 +505,8 @@ async fn write_streaming_response<W: AsyncWriteExt + Unpin>(
     mut response: Response,
     streaming_body: crate::StreamingBody,
 ) -> Result<()> {
-    response.headers.insert(header::TRANSFER_ENCODING, "chunked");
-    response.headers.insert(header::CONNECTION, "close");
+    response.headers.insert(header::TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+    response.headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
 
     let mut head = Vec::with_capacity(256);
     head.extend_from_slice(

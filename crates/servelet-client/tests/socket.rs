@@ -10,7 +10,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use servelet_core::{header, Method, Request, Response, StatusCode, Uri};
+use servelet_core::{header, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use servelet_router::Router;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -40,7 +40,7 @@ fn router_echo_body() -> Router {
         "/echo",
         |req: Request| async move {
             Response::new(StatusCode::OK, req.body().to_vec())
-                .with_header("content-type", "text/plain")
+                .with_header("content-type", HeaderValue::from_static("text/plain"))
         },
     )
 }
@@ -102,7 +102,7 @@ async fn status_code_survives_the_wire() {
 async fn response_headers_are_readable() {
     let addr = spawn_server(
         Router::new().route(Method::GET, "/typed", |_req| async move {
-            Response::new(StatusCode::OK, b"x".to_vec()).with_header("content-type", "application/json")
+            Response::new(StatusCode::OK, b"x".to_vec()).with_header("content-type", HeaderValue::from_static("application/json"))
         }),
     )
     .await;

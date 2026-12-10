@@ -60,7 +60,12 @@ fn build(&self, status: StatusCode, body: Vec<u8>) -> Response {
         resp.headers_mut().insert(name.to_string(), value.clone());
     }
     for cookie in &self.cookies {
-        resp.headers_mut().append(servelet_core::header::SET_COOKIE, cookie.encoded());
+        // A cookie that fails validation is a programming error at the builder, not a client
+        // condition: `try_encoded` is the checked form, and its output is a legal field value.
+        let encoded = cookie.try_encoded().expect("invalid cookie set on a response");
+        let value = servelet_core::HeaderValue::from_bytes(encoded)
+            .expect("a validated cookie serializes to a legal header value");
+        resp.headers_mut().append(servelet_core::header::SET_COOKIE, value);
     }
     resp
 }
@@ -92,7 +97,7 @@ pub fn streaming(&mut self, rx: tokio::sync::mpsc::Receiver<std::result::Result<
 pub fn json<T: AsTerm>(&mut self, value: T) -> Response {
     let term = value.to_term();
     let body = wirefold::codec::syntax::render_surface(&term, wirefold::codec::syntax::Surface::Json);
-    self.content_type("application/json");
+    self.content_type(servelet_core::HeaderValue::from_static("application/json"));
     self.build(self.status, body.into_bytes())
 }
 
@@ -102,7 +107,7 @@ pub fn json<T: AsTerm>(&mut self, value: T) -> Response {
 pub fn json_ref<T: AsTerm>(&mut self, value: &T) -> Response {
     let term = value.to_term();
     let body = wirefold::codec::syntax::render_surface(&term, wirefold::codec::syntax::Surface::Json);
-    self.content_type("application/json");
+    self.content_type(servelet_core::HeaderValue::from_static("application/json"));
     self.build(self.status, body.into_bytes())
 }
 }

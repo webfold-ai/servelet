@@ -12,7 +12,7 @@
 //! `Event` only has the `Data` variant (the one real call site ever constructs;
 //! `Event::Comment`/`::Retry`-as-a-per-event-variant aren't ported).
 
-use servelet_core::header;
+use servelet_core::{header, HeaderValue};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -97,8 +97,8 @@ impl Sse {
 impl Sse {
     pub fn respond_to(self, _req: &servelet_core::Request) -> servelet_core::Response {
         let mut resp = servelet_core::Response::new(servelet_core::StatusCode::OK, Vec::new());
-        resp.headers_mut().insert(header::CONTENT_TYPE, "text/event-stream");
-        resp.headers_mut().insert("cache-control", "no-cache");
+        resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+        resp.headers_mut().insert("cache-control", HeaderValue::from_static("no-cache"));
         resp.extensions_mut().insert(SseBody {
             rx: std::sync::Arc::new(tokio::sync::Mutex::new(Some(self.rx))),
             keep_alive: self.keep_alive,
