@@ -86,6 +86,7 @@ async fn read_request_buffered<R: AsyncReadExt + AsyncWriteExt + Unpin>(
 
     let mut headers = HeaderMap::new();
     let mut content_length: Option<usize> = None;
+    let mut te_present = false;
     let mut te_chunked = false;
     // Total bytes seen across every header line, and how many there have been. Both are
     // checked as bytes ARRIVE rather than at the end, so a peer sending an endless header
@@ -133,20 +134,39 @@ async fn read_request_buffered<R: AsyncReadExt + AsyncWriteExt + Unpin>(
             // `Content-Length: 5` and `Content-Length: 500` was served with the LAST value and
             // no complaint. Two values that agree are harmless and are accepted; two that
             // disagree are the shape of a smuggling attempt and are refused. RFC 9112 §6.3.
-            let parsed = value.to_str().ok().and_then(|s| s.parse::<usize>().ok());
-            match (content_length, parsed) {
-                (Some(previous), Some(this)) if previous != this => {
+            //
+            // HARDENING (request smuggling, unparseable Content-Length): a value that is not a
+            // number used to parse to `None`, and the catch-all arm then OVERWROTE an earlier
+            // valid length with it - `Content-Length: 5` followed by `Content-Length: abc` read
+            // as "no body", the five body bytes stayed in the socket, and the keep-alive loop
+            // parsed them as the next request. RFC 9110 §8.6 is `1*DIGIT`, so anything else is
+            // refused, and a later header can never reset a valid one to `None`.
+            let raw = value.to_str().unwrap_or("");
+            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(Error::Parse(
+                    "Content-Length is not a decimal number".into(),
+                ));
+            }
+            let this: usize = raw
+                .parse()
+                .map_err(|_| Error::Parse("Content-Length does not fit in a usize".into()))?;
+            match content_length {
+                Some(previous) if previous != this => {
                     return Err(Error::Parse(format!(
                         "two different Content-Length values ({previous} and {this})"
                     )));
                 }
-                (_, this) => content_length = this,
+                _ => content_length = Some(this),
             }
         }
-        if name.as_str() == header::TRANSFER_ENCODING
-            && value.to_str().unwrap_or("").to_ascii_lowercase().contains("chunked")
-        {
-            te_chunked = true;
+        if name.as_str() == header::TRANSFER_ENCODING {
+            // Any Transfer-Encoding, not only chunked: RFC 9112 §6.1 says a message with both
+            // framings is ambiguous and the recipient must refuse, and a TE the server does not
+            // understand is exactly the case where a front proxy and this server disagree.
+            te_present = true;
+            if value.to_str().unwrap_or("").to_ascii_lowercase().contains("chunked") {
+                te_chunked = true;
+            }
         }
         headers.insert(name, value);
     }
@@ -156,10 +176,12 @@ async fn read_request_buffered<R: AsyncReadExt + AsyncWriteExt + Unpin>(
     // the chunked framing the peer also declared. RFC 9112 §6.1 is unambiguous that a message
     // with both is ambiguous, and that the recipient must refuse it rather than pick. A front
     // proxy that picks the other one is the whole attack.
-    if content_length.is_some() && te_chunked {
-        return Err(Error::Parse(
-            "both Content-Length and Transfer-Encoding: chunked present".into(),
-        ));
+    if content_length.is_some() && te_present {
+        return Err(Error::Parse(if te_chunked {
+            "both Content-Length and Transfer-Encoding: chunked present".into()
+        } else {
+            "both Content-Length and Transfer-Encoding present".into()
+        }));
     }
     let content_length = content_length.unwrap_or(0);
 

@@ -429,6 +429,70 @@ async fn two_identical_content_lengths_are_accepted() {
     assert!(String::from_utf8_lossy(&reply).contains("hello"));
 }
 
+/// A `Content-Length` that is not a decimal number. RFC 9110 §8.6 is `1*DIGIT`; the moved code
+/// parsed it to `None`, which read as "no body" while the bytes stayed in the socket.
+#[tokio::test]
+async fn a_non_numeric_content_length_is_answered_400() {
+    let addr = spawn_default().await;
+    let mut request = Vec::from("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: abc\r\n\r\n");
+    request.extend_from_slice(b"GET /ok HTTP/1.1\r\nHost: internal\r\n\r\n");
+
+    let reply = exchange(addr, &request).await;
+    assert_refused(&reply);
+    assert!(
+        String::from_utf8_lossy(&reply).contains("Content-Length is not a decimal number"),
+        "the refusal must name the rule: {}",
+        String::from_utf8_lossy(&reply)
+    );
+    assert!(
+        !String::from_utf8_lossy(&reply).contains("ok /ok"),
+        "the trailing request must never be answered: {}",
+        String::from_utf8_lossy(&reply)
+    );
+}
+
+/// The desync this lane fixes: a VALID `Content-Length` followed by an unparseable one. The
+/// catch-all arm overwrote the valid length with `None`, so the server read no body, answered the
+/// first request, and parsed the body bytes as the next request.
+#[tokio::test]
+async fn a_valid_content_length_followed_by_an_invalid_one_is_answered_400() {
+    let addr = spawn_default().await;
+    let mut request =
+        Vec::from("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: abc\r\n\r\n");
+    request.extend_from_slice(b"GET /ok HTTP/1.1\r\nHost: internal\r\n\r\n");
+
+    let reply = exchange(addr, &request).await;
+    assert_refused(&reply);
+    assert!(
+        !String::from_utf8_lossy(&reply).contains("ok /ok"),
+        "the bytes after the desynced body must never be parsed as a request: {}",
+        String::from_utf8_lossy(&reply)
+    );
+}
+
+/// `+5` parses as a `usize` in Rust but is not `1*DIGIT`, so it was accepted while another HTTP
+/// parser would refuse it - a decoding differential is a smuggling surface. Also pins an
+/// oversized value: the parse must fail, not wrap.
+#[tokio::test]
+async fn a_signed_or_oversized_content_length_is_answered_400() {
+    let addr = spawn_default().await;
+    for cl in ["+5", "5, 5", "999999999999999999999999999999999999999"] {
+        let request = format!("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: {cl}\r\n\r\nhello");
+        let reply = exchange(addr, request.as_bytes()).await;
+        assert_refused(&reply);
+    }
+}
+
+/// A `Transfer-Encoding` that is not chunked is still a second framing. RFC 9112 §6.1 says a
+/// message with both is ambiguous; picking the Content-Length would be the smuggling half.
+#[tokio::test]
+async fn content_length_with_a_non_chunked_transfer_encoding_is_answered_400() {
+    let addr = spawn_default().await;
+    let request = b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: identity\r\n\r\nhello";
+    let reply = exchange(addr, request).await;
+    assert_refused(&reply);
+}
+
 /// A bare LF inside the header block. A front proxy that frames on CRLF and this server that
 /// frames on LF disagree about where the request ends, and the gap is a request neither side
 /// authorised. The moved code accepted bare LF both as a line terminator and as the head
