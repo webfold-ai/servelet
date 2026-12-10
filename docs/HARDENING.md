@@ -8,11 +8,10 @@ innocent connections and no other test would notice.
 Counts in this document come from one run of
 
 ```
-cargo test -j3 --workspace --no-fail-fast
+cargo test -j3 --workspace
 ```
 
-on this worktree at the commit that adds this file: **172 passed, 0 failed, 0 hung**
-(171 before the last WebSocket test was added).
+on this worktree at the commit that adds this file: **194 passed, 0 failed, 0 hung**.
 
 ---
 
@@ -50,12 +49,15 @@ present, and overwrote `content_length` on every duplicate):
 | `Content-Length` **and** `Transfer-Encoding: chunked` | `400` (RFC 9112 §6.1: refuse, do not pick) | `both_content_length_and_transfer_encoding_is_answered_400` |
 | two differing `Content-Length` | `400`, and the trailing request is never answered | `two_differing_content_lengths_are_answered_400` |
 | two IDENTICAL `Content-Length` | accepted (RFC 9112 §6.3) | `two_identical_content_lengths_are_accepted` |
+| a non-numeric `Content-Length` (`abc`, `+5`, `5, 5`, one too large for `usize`) | `400` (RFC 9110 §8.6 is `1*DIGIT`) | `a_non_numeric_content_length_is_answered_400`, `a_signed_or_oversized_content_length_is_answered_400` |
+| a valid `Content-Length` followed by an invalid one | `400`; the later header never resets the valid length, and the body bytes are never parsed as a request | `a_valid_content_length_followed_by_an_invalid_one_is_answered_400` |
+| `Content-Length` and a NON-chunked `Transfer-Encoding` | `400` (any second framing is ambiguous) | `content_length_with_a_non_chunked_transfer_encoding_is_answered_400` |
 | bare LF inside a header | `400` | `a_bare_line_feed_inside_a_header_is_answered_400` |
 | bare LF as the head terminator | `400` | `a_bare_line_feed_as_the_head_terminator_is_answered_400` |
 | bare LF ending the request line | `400` | `a_bare_line_feed_terminating_the_request_line_is_answered_400` |
 | ordinary CRLF framing | served | `a_crlf_framed_request_is_still_served` |
 
-23 tests, all real sockets (`tests/hardening.rs`) — a hand-written `TcpStream` speaking HTTP,
+31 tests, all real sockets (`tests/hardening.rs`) — a hand-written `TcpStream` speaking HTTP,
 because the property is what the peer SEES.
 
 ## 2. `servelet-ws` — frame, message, fragmentation and idle ceilings
