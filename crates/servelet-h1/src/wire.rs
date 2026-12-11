@@ -357,6 +357,9 @@ pub async fn serve_connection_with_limits<S: AsyncRead + AsyncWrite + Unpin + Se
             }
         };
         let keep = req.version() != Version::HTTP_10 && !connection_close(req.headers());
+        // The method decides whether the response may carry a body at all (HEAD), and it has to
+        // be read before `handle` consumes the request.
+        let method = req.method().clone();
         let mut resp = router.handle(req).await;
         // An upgraded connection (a WebSocket, today): the handler stashed a callback on the
         // response and the connection is now ITSS. The `BufReader` goes with it, unread buffer
@@ -378,24 +381,30 @@ pub async fn serve_connection_with_limits<S: AsyncRead + AsyncWrite + Unpin + Se
         // (`crate::httpsrv::httpx::sse::SseBody`) is another crate's. The generic streaming branch
         // below is untouched: an SSE body is stashed the same way and, without its formatter,
         // still goes out as real chunked bytes.
-        // A response that carries a writer for its own body (SSE does; `servelet-sse`) is
-        // written by that writer. Erasing the concrete reader type here is what lets a writer
-        // written against any `AsyncWrite` be stored in the response and used here.
-        if let Some(formatter) = crate::streaming::take_formatter(&mut resp) {
-            let mut writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send) = &mut reader;
-            let written = (formatter)(&mut writer, resp).await;
-            if let Err(e) = written {
-                eprintln!("DEBUG  target=servelet::serve");  // was: DEBUG target: "servelet::serve", error = %e, "connection closed during streaming response"
+        // A response that must not carry a body gets its head written and nothing else: a HEAD
+        // answer, and every 1xx/204/304. Letting them fall into the body writers below is the
+        // keep-alive desync (CWE-444) - the peer reads the "body" as the next response.
+        let no_body = method == Method::HEAD
+            || resp.status() == StatusCode::NO_CONTENT
+            || resp.status() == StatusCode::NOT_MODIFIED
+            || resp.status().is_informational();
+        if !no_body {
+            if let Some(formatter) = crate::streaming::take_formatter(&mut resp) {
+                let mut writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send) = &mut reader;
+                let written = (formatter)(&mut writer, resp).await;
+                if let Err(e) = written {
+                    eprintln!("DEBUG  target=servelet::serve");  // was: DEBUG target: "servelet::serve", error = %e, "connection closed during streaming response"
+                }
+                break;
             }
-            break;
-        }
-        if let Some(streaming_body) = crate::streaming_body(&resp) {
-            if let Err(e) = write_streaming_response(&mut reader, resp, streaming_body).await {
-                eprintln!("DEBUG  target=servelet::serve");  // was: DEBUG target: "servelet::serve", error = %e, "connection closed during streaming response"
+            if let Some(streaming_body) = crate::streaming_body(&resp) {
+                if let Err(e) = write_streaming_response(&mut reader, resp, streaming_body).await {
+                    eprintln!("DEBUG  target=servelet::serve");  // was: DEBUG target: "servelet::serve", error = %e, "connection closed during streaming response"
+                }
+                break;
             }
-            break;
         }
-        if let Err(e) = write_response(&mut reader, resp).await {
+        if let Err(e) = write_response_for(&mut reader, resp, &method).await {
             eprintln!("DEBUG  target=servelet::serve");  // was: DEBUG target: "servelet::serve", error = %e, "connection closed while writing response"
             break;
         }
@@ -439,12 +448,62 @@ async fn write_bad_request<W: AsyncWriteExt + Unpin>(writer: &mut W, why: &Error
 
 pub async fn write_response<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
-    mut response: Response,
+    response: Response,
 ) -> Result<()> {
-    if !response.headers.contains_key(header::CONTENT_LENGTH) {
-        response
-            .headers
-            .insert(header::CONTENT_LENGTH, HeaderValue::from(response.body.len()));
+    write_response_for(writer, response, &Method::GET).await
+}
+
+/// [`write_response`] for a known request method.
+///
+/// Two framing rules live here, both of them about what the peer will believe:
+///
+/// * A `HEAD` answer carries the head of the `GET` it answers and **no body** (RFC 9110
+///   §9.3.2); a `204`, `304` or `1xx` response never carries one either. Writing the body
+///   anyway on a kept-alive connection is a response desync (CWE-444): the peer reads the
+///   "body" as the beginning of the next response.
+/// * A handler-set `Content-Length` is **checked against the bytes actually written**. A
+///   buffer response is length-framed by this writer, so a length that disagrees with the body
+///   - a handler echoing a client-supplied length, say - is replaced by the real one instead
+///   of being emitted as a second, contradictory framing.
+///
+/// `HEAD` and `304` are the two cases where a length describing a representation is correct
+/// even though no body follows, so a valid declared length is kept there.
+pub async fn write_response_for<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    mut response: Response,
+    method: &Method,
+) -> Result<()> {
+    let status = response.status;
+    let no_body = method == &Method::HEAD
+        || status == StatusCode::NO_CONTENT
+        || status == StatusCode::NOT_MODIFIED
+        || status.is_informational();
+    // Where Content-Length describes a representation rather than the bytes on this wire.
+    let length_describes_representation =
+        method == &Method::HEAD || status == StatusCode::NOT_MODIFIED;
+
+    // A buffered response is framed by Content-Length and written whole; a handler-set
+    // Transfer-Encoding would make the peer frame it the other way (RFC 9112 §6.1 refuses a
+    // message with both). The streaming paths are the only ones that chunk.
+    response.headers.remove(header::TRANSFER_ENCODING);
+
+    let declared_length = response.headers.get(header::CONTENT_LENGTH).and_then(|value| {
+        let raw = value.to_str().ok()?;
+        if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        raw.parse::<usize>().ok()
+    });
+    if status == StatusCode::NO_CONTENT || status.is_informational() {
+        // RFC 9110 §8.6: a 204 (and every 1xx) MUST NOT carry Content-Length.
+        response.headers.remove(header::CONTENT_LENGTH);
+    } else if length_describes_representation {
+        response.headers.insert(
+            header::CONTENT_LENGTH,
+            HeaderValue::from(declared_length.unwrap_or(response.body.len())),
+        );
+    } else {
+        response.headers.insert(header::CONTENT_LENGTH, HeaderValue::from(response.body.len()));
     }
     if response.version != Version::HTTP_10 && !response.headers.contains_key(header::CONNECTION) {
         response.headers.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
@@ -459,19 +518,29 @@ pub async fn write_response<W: AsyncWriteExt + Unpin>(
         format!(
             "{} {} {}\r\n",
             response.version.as_str(),
-            response.status.as_u16(),
-            status_reason(response.status)
+            status.as_u16(),
+            status_reason(status)
         )
         .as_bytes(),
     );
     for (name, value) in response.headers.iter() {
+        // The type invariant already refuses these, but the wire is the last place that can
+        // check before bytes leave the process: a name that is not a token would be written
+        // as two header lines.
+        if HeaderName::try_from(name).is_err() {
+            return Err(Error::Http(format!(
+                "refusing to write header name {name:?}: not an HTTP token"
+            )));
+        }
         buf.extend_from_slice(name.as_bytes());
         buf.extend_from_slice(b": ");
         buf.extend_from_slice(value.as_bytes());
         buf.extend_from_slice(b"\r\n");
     }
     buf.extend_from_slice(b"\r\n");
-    buf.extend_from_slice(&response.body);
+    if !no_body {
+        buf.extend_from_slice(&response.body);
+    }
     writer.write_all(&buf).await?;
     Ok(())
 }
@@ -505,6 +574,7 @@ async fn write_streaming_response<W: AsyncWriteExt + Unpin>(
     mut response: Response,
     streaming_body: crate::StreamingBody,
 ) -> Result<()> {
+    response.headers.remove(header::CONTENT_LENGTH);
     response.headers.insert(header::TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
     response.headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
 

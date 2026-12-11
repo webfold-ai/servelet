@@ -133,7 +133,7 @@ impl Request {
 
     pub fn with_header(
         mut self,
-        name: impl Into<HeaderName>,
+        name: impl IntoHeaderName,
         value: impl Into<HeaderValue>,
     ) -> Self {
         self.headers.insert(name, value);
@@ -212,7 +212,7 @@ impl Response {
 
     pub fn with_header(
         mut self,
-        name: impl Into<HeaderName>,
+        name: impl IntoHeaderName,
         value: impl Into<HeaderValue>,
     ) -> Self {
         self.headers.insert(name, value);

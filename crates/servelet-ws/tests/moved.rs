@@ -3,7 +3,7 @@
 //! biota's `mod tests` said `use super::*` inside one crate, this is a separate crate. Two of
 //! the five bind a real local socket and speak real frames over it.
 
-use servelet_core::{HeaderValue, Method, Request};
+use servelet_core::{HeaderName, HeaderValue, Method, Request};
 use servelet_ws::{accept, base64_encode, compute_accept_key, connect, sha1, Message};
 
 /// SHA-1 against known test vectors (FIPS 180-1) — proves the hand-rolled implementation is
@@ -61,7 +61,7 @@ async fn websocket_handshake_and_frames_round_trip_over_real_tcp() {
         for line in &request_lines[1..] {
             if let Some((k, v)) = line.split_once(':') {
                 req = req.with_header(
-                    k.trim().to_string(),
+                    HeaderName::try_from(k.trim()).expect("test handshake header name"),
                     HeaderValue::try_from(v.trim()).expect("test handshake header"),
                 );
             }
@@ -108,7 +108,7 @@ async fn websocket_ping_gets_automatic_pong() {
         for line in &request_lines[1..] {
             if let Some((k, v)) = line.split_once(':') {
                 req = req.with_header(
-                    k.trim().to_string(),
+                    HeaderName::try_from(k.trim()).expect("test handshake header name"),
                     HeaderValue::try_from(v.trim()).expect("test handshake header"),
                 );
             }
