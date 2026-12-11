@@ -265,6 +265,7 @@ struct ClientInner {
     follow_redirects: bool,
     max_redirects: usize,
     retry: Option<RetryPolicy>,
+    max_response_bytes: usize,
 }
 
 impl Default for ClientInner {
@@ -275,6 +276,10 @@ impl Default for ClientInner {
             follow_redirects: true,
             max_redirects: 10,
             retry: None,
+            // A peer that declares (or just streams) an endless body must not be able to make
+            // this client allocate without a bound. 64 MiB matches the transport client's
+            // default; a caller that really wants more says so.
+            max_response_bytes: 64 * 1024 * 1024,
         }
     }
 }
@@ -341,13 +346,31 @@ impl Form {
         let mut body = Vec::new();
         for (name, part) in &self.parts {
             body.extend_from_slice(format!("--{}\r\n", self.boundary).as_bytes());
-            let mut disposition = format!("Content-Disposition: form-data; name=\"{name}\"");
+            // A field name or filename is caller-supplied (often from a user's own file
+            // picker) and lands inside a header line: a raw CR/LF would end the part's header
+            // block early and inject a second part or header (CWE-93). Quote the way the HTML
+            // form-data encoding does - `"` becomes %22, CR %0D, LF %0A - so the value stays
+            // one header line and stays readable.
+            let quote = |value: &str| -> String {
+                value
+                    .replace('%', "%25")
+                    .replace('"', "%22")
+                    .replace('\r', "%0D")
+                    .replace('\n', "%0A")
+            };
+            let mut disposition = format!("Content-Disposition: form-data; name=\"{}\"", quote(name));
             if let Some(filename) = &part.filename {
-                disposition.push_str(&format!("; filename=\"{filename}\""));
+                disposition.push_str(&format!("; filename=\"{}\"", quote(filename)));
             }
             body.extend_from_slice(format!("{disposition}\r\n").as_bytes());
             if let Some(ct) = &part.content_type {
-                body.extend_from_slice(format!("Content-Type: {ct}\r\n").as_bytes());
+                // Same rule for the media type: it is written as a header value, so it must
+                // be one. An invalid one is a caller error, refused rather than injected.
+                let ct = HeaderValue::from_bytes(ct.as_bytes())
+                    .expect("a multipart part's content type must be a legal header value");
+                body.extend_from_slice(b"Content-Type: ");
+                body.extend_from_slice(ct.as_bytes());
+                body.extend_from_slice(b"\r\n");
             }
             body.extend_from_slice(b"\r\n");
             body.extend_from_slice(&part.body);
@@ -453,8 +476,9 @@ impl RequestBuilder {
     /// the caller gets the connection directly instead, no in-between logic).
     pub async fn send_streaming(self) -> Result<StreamingResponse> {
         let uri = self.uri?;
+        let max = self.client.inner.max_response_bytes;
         let (stream, _was_pooled) = connect(&uri, &self.client.inner.resolve_overrides).await?;
-        send_request_streaming(stream, self.method, &uri, self.headers, self.body).await
+        send_request_streaming(stream, self.method, &uri, self.headers, self.body, max).await
     }
 }
 
@@ -467,6 +491,7 @@ async fn send_with_redirects(
     mut headers: HeaderMap,
     mut body: Option<Vec<u8>>,
 ) -> Result<Response> {
+    let max = client.inner.max_response_bytes;
     for _ in 0..=client.inner.max_redirects {
         if let Some(domain) = uri.host() {
             let is_secure = uri.scheme_str() == Some("https");
@@ -478,13 +503,13 @@ async fn send_with_redirects(
         }
 
         let (stream, was_pooled) = connect(&uri, &client.inner.resolve_overrides).await?;
-        let mut result = send_request(stream, method.clone(), &uri, headers.clone(), body.clone()).await;
+        let mut result = send_request(stream, method.clone(), &uri, headers.clone(), body.clone(), max).await;
         if was_pooled && result.is_err() {
             // A pooled connection's first write/read failing is expected, not exceptional —
             // see `connect`'s own doc for the three real ways this happens. Retry exactly once
             // on a guaranteed-fresh connection before giving up.
             let fresh = connect_fresh(&uri, &client.inner.resolve_overrides).await?;
-            result = send_request(fresh, method.clone(), &uri, headers.clone(), body.clone()).await;
+            result = send_request(fresh, method.clone(), &uri, headers.clone(), body.clone(), max).await;
         }
         let resp = result?;
 
@@ -504,6 +529,16 @@ async fn send_with_redirects(
             return Ok(resp);
         };
         let next_uri = resolve_redirect_uri(&uri, location)?;
+        // A redirect to a different origin must not carry the credentials that were meant for
+        // this one (CWE-201): an Authorization or Cookie header copied across hosts leaks the
+        // first origin's authority to whoever the second names. The cookie jar below still
+        // adds back only what the NEW origin is allowed to see.
+        if !same_origin(&uri, &next_uri) {
+            headers = headers_without(
+                headers,
+                &[header::AUTHORIZATION, header::COOKIE, "proxy-authorization"],
+            );
+        }
         // 303 always becomes a bodyless GET; 301/302 do the same ONLY for a POST original (the
         // legacy browser behavior every HTTP client, reqwest included, still follows); 307/308
         // preserve the method and body exactly.
@@ -515,6 +550,42 @@ async fn send_with_redirects(
         uri = next_uri;
     }
     Err(Error::Http(format!("too many redirects (> {})", client.inner.max_redirects)))
+}
+
+/// Whether two URIs name the same origin (scheme, host, effective port) - the boundary a
+/// redirect may not carry credentials across.
+fn same_origin(a: &Uri, b: &Uri) -> bool {
+    fn parts(uri: &Uri) -> (Option<&str>, Option<&str>, u16) {
+        let scheme = uri.scheme_str();
+        let port = uri.port_u16().unwrap_or(match scheme {
+            Some("https") => 443,
+            _ => 80,
+        });
+        (scheme, uri.host(), port)
+    }
+    let (a_scheme, a_host, a_port) = parts(a);
+    let (b_scheme, b_host, b_port) = parts(b);
+    a_scheme == b_scheme
+        && a_host.map(str::to_ascii_lowercase) == b_host.map(str::to_ascii_lowercase)
+        && a_port == b_port
+}
+
+/// A copy of `headers` without the named ones. Rebuilt rather than removed in place so it needs
+/// no removal API on `HeaderMap`; a name that does not re-parse is dropped (it could not have
+/// come from a `HeaderMap` in the first place).
+fn headers_without(headers: HeaderMap, drop: &[&str]) -> HeaderMap {
+    let kept: Vec<(HeaderName, HeaderValue)> = headers
+        .iter()
+        .filter(|(name, _)| !drop.iter().any(|d| name.eq_ignore_ascii_case(d)))
+        .filter_map(|(name, value)| {
+            name.parse::<HeaderName>().ok().map(|name| (name, value.clone()))
+        })
+        .collect();
+    let mut out = HeaderMap::new();
+    for (name, value) in kept {
+        out.append(name, value);
+    }
+    out
 }
 
 fn resolve_redirect_uri(base: &Uri, location: &str) -> Result<Uri> {
@@ -621,6 +692,13 @@ impl ClientBuilder {
         self
     }
 
+    /// The most response-body bytes one request may read (default 64 MiB). Every framing -
+    /// Content-Length, chunked, read-until-EOF and the streaming path - is held to it.
+    pub fn max_response_bytes(mut self, n: usize) -> Self {
+        self.0.max_response_bytes = n;
+        self
+    }
+
     pub fn build(self) -> Client {
         Client { inner: Arc::new(self.0) }
     }
@@ -632,4 +710,56 @@ pub async fn get(url: impl AsRef<str>) -> Result<Response> {
 
 pub async fn post(url: impl AsRef<str>) -> Result<Response> {
     Client::new().post(url).send().await
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    //! The two client-side fixes that are pure functions, tested without a socket. The
+    //! network-shaped ones (trailer consumption, body limits, the redirect itself) are in
+    //! `tests/hardening.rs`.
+    use super::*;
+
+    #[test]
+    fn multipart_field_names_cannot_inject_a_header() {
+        let form = Form::new().part(
+            "a\"\r\nX-Injected: yes",
+            Part::text("value").file_name("f\"\r\nY-Injected: yes"),
+        );
+        let (content_type, body) = form.encode();
+        let text = String::from_utf8(body).unwrap();
+        let head = text.split("\r\n\r\n").next().unwrap();
+        assert!(
+            !head.contains("\r\nX-Injected") && !head.contains("\r\nY-Injected"),
+            "the part's header block was split: {head:?}"
+        );
+        assert!(
+            head.contains("name=\"a%22%0D%0AX-Injected: yes\""),
+            "the name is quoted: {head:?}"
+        );
+        assert!(head.contains("filename=\"f%22%0D%0AY-Injected: yes\""), "{head:?}");
+        assert!(content_type.starts_with("multipart/form-data; boundary=servelet-"));
+    }
+
+    #[test]
+    fn origins_compare_scheme_host_and_effective_port() {
+        let a = parse_uri("http://example.com/x").unwrap();
+        let b = parse_uri("http://example.com:80/y").unwrap();
+        let c = parse_uri("http://other.example.com/y").unwrap();
+        let d = parse_uri("https://example.com/y").unwrap();
+        assert!(same_origin(&a, &b), "the default port is the same port");
+        assert!(!same_origin(&a, &c));
+        assert!(!same_origin(&a, &d), "a scheme change is a different origin");
+    }
+
+    #[test]
+    fn headers_without_keeps_everything_else() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer x"));
+        headers.insert(header::COOKIE, HeaderValue::from_static("a=b"));
+        headers.insert("x-other", HeaderValue::from_static("kept"));
+        let kept = headers_without(headers, &[header::AUTHORIZATION, header::COOKIE]);
+        assert!(kept.get(header::AUTHORIZATION).is_none());
+        assert!(kept.get(header::COOKIE).is_none());
+        assert_eq!(kept.get("x-other").unwrap().to_str().unwrap(), "kept");
+    }
 }

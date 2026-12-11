@@ -76,10 +76,19 @@ pub struct StreamReader {
 
 impl StreamReader {
     pub async fn read_line(&mut self) -> io::Result<&[u8]> {
+        self.read_line_limited(usize::MAX).await
+    }
+
+    /// [`read_line`](Self::read_line) with a ceiling on the line's length, checked as bytes
+    /// arrive: a peer that never sends `\n` must not make this allocate without a bound.
+    pub async fn read_line_limited(&mut self, limit: usize) -> io::Result<&[u8]> {
         self.line.clear();
         loop {
             if let Some(i) = self.buf[self.pos..].iter().position(|b| *b == b'\n') {
                 let end = self.pos + i + 1;
+                if self.line.len() + (end - self.pos) > limit {
+                    return Err(line_too_long(limit));
+                }
                 self.line.extend_from_slice(&self.buf[self.pos..end]);
                 self.pos = end;
                 if self.pos == self.buf.len() {
@@ -89,11 +98,12 @@ impl StreamReader {
                 return Ok(&self.line);
             }
 
-            if self.pos < self.buf.len() {
+            let available = self.buf.len() - self.pos;
+            if self.line.len() + available > limit {
+                return Err(line_too_long(limit));
+            }
+            if available > 0 {
                 self.line.extend_from_slice(&self.buf[self.pos..]);
-                self.buf.clear();
-                self.pos = 0;
-            } else {
                 self.buf.clear();
                 self.pos = 0;
             }
@@ -166,6 +176,13 @@ impl StreamReader {
         let leftover = self.buf[self.pos..].to_vec();
         (self.inner, leftover)
     }
+}
+
+fn line_too_long(limit: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("a response line is longer than {limit} bytes"),
+    )
 }
 
 #[cfg(feature = "tls")]
