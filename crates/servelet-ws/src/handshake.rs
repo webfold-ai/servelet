@@ -107,3 +107,64 @@ pub fn generate_key() -> String {
     }
     base64_encode(&bytes)
 }
+
+/// Decode one base64 string, strictly: 4-character groups, `=` only as padding at the end.
+/// `None` on any byte outside the alphabet or a misplaced pad.
+pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let bytes = s.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let value = |b: u8| BASE64_ALPHABET.iter().position(|&c| c == b).map(|i| i as u8);
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    let mut padded = false;
+    for (index, chunk) in bytes.chunks(4).enumerate() {
+        let last_group = index + 1 == bytes.len() / 4;
+        let mut vals = [0u8; 4];
+        let mut pad = 0;
+        for (i, &b) in chunk.iter().enumerate() {
+            if b == b'=' {
+                // Padding exists only at the end of the last group, and never in slot 0/1.
+                if !last_group || i < 2 || padded && i != 3 {
+                    return None;
+                }
+                pad += 1;
+                padded = true;
+                vals[i] = 0;
+            } else {
+                if padded {
+                    return None;
+                }
+                vals[i] = value(b)?;
+            }
+        }
+        out.push((vals[0] << 2) | (vals[1] >> 4));
+        if pad < 2 {
+            out.push((vals[1] << 4) | (vals[2] >> 2));
+        }
+        if pad < 1 {
+            out.push((vals[2] << 6) | vals[3]);
+        }
+    }
+    Some(out)
+}
+
+/// RFC 6455 §4.2.1 item 5: a client's `Sec-WebSocket-Key` is base64 of a 16-byte nonce.
+pub fn is_valid_client_key(key: &str) -> bool {
+    base64_decode(key).map(|decoded| decoded.len() == 16).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod base64_tests {
+    #[test]
+    fn the_base64_decoder_is_strict() {
+        use super::base64_decode;
+        // RFC 6455 section 1.3's example key.
+        const KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+        assert_eq!(base64_decode(KEY).unwrap().len(), 16);
+        assert!(base64_decode("").unwrap().is_empty());
+        for bad in ["a", "abc", "ab=c", "=abc", "ab==cd==", "a b c d"] {
+            assert!(base64_decode(bad).is_none(), "{bad:?} decoded");
+        }
+    }
+}
