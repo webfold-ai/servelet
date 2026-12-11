@@ -174,3 +174,20 @@ async fn a_handler_declared_length_that_is_not_a_number_is_replaced() {
     assert_eq!(content_length(&head), Some(body.len()), "{head:?}");
     assert_eq!(body, b"hello");
 }
+
+#[tokio::test]
+async fn a_chunk_size_that_would_overflow_is_refused_with_a_400() {
+    let addr = spawn().await;
+    // usize::MAX as a hex chunk size: `size + 2` overflowed (a panic in debug, a wrapped tiny
+    // allocation in release) before the size was compared to the body limit.
+    let raw = exchange(
+        addr,
+        "POST /echo HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nffffffffffffffff\r\n",
+    )
+    .await;
+    let text = String::from_utf8_lossy(&raw);
+    assert!(
+        text.starts_with("HTTP/1.1 400"),
+        "an overflowing chunk size must be a typed refusal, got: {text:?}"
+    );
+}

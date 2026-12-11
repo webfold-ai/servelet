@@ -248,14 +248,16 @@ async fn read_request_buffered<R: AsyncReadExt + AsyncWriteExt + Unpin>(
                 break;
             }
             // HARDENING: a chunk size line can itself claim anything at all, and the moved code
-            // allocated `size + 2` from it unchecked. Checked before the allocation.
-            if body.len() + size + 2 > limits.max_body_bytes {
+            // allocated `size + 2` from it unchecked. Checked before the allocation, in
+            // saturating arithmetic: `size + 2` on `usize::MAX` overflows - a panic in a debug
+            // build and a wrapped, tiny allocation in release.
+            if body.len().saturating_add(size).saturating_add(2) > limits.max_body_bytes {
                 return Err(Error::Parse(format!(
                     "chunked body of more than {} bytes",
                     limits.max_body_bytes
                 )));
             }
-            let mut chunk = vec![0u8; size + 2]; // data + CRLF
+            let mut chunk = vec![0u8; size.saturating_add(2)]; // data + CRLF
             reader.read_exact(&mut chunk).await?;
             body.extend_from_slice(&chunk);
         }
