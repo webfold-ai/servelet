@@ -31,7 +31,7 @@ mod limits;
 
 pub use client::{connect, connect_with_limits};
 pub use frame::{Message, WebSocket};
-pub use handshake::{base64_encode, compute_accept_key, generate_key, sha1};
+pub use handshake::{base64_decode, base64_encode, compute_accept_key, generate_key, is_valid_client_key, sha1};
 pub use limits::{
     WsLimits, CLOSE_GOING_AWAY, CLOSE_INVALID_PAYLOAD, CLOSE_PROTOCOL_ERROR, CLOSE_TOO_BIG,
 };
@@ -62,15 +62,42 @@ pub async fn accept_with_limits<S: AsyncRead + AsyncWrite + Unpin>(
     pending: Vec<u8>,
     limits: WsLimits,
 ) -> Result<WebSocket<S>> {
+    // RFC 6455 section 4.2.1, every check BEFORE the 101 is written: a plain GET carrying a
+    // Sec-WebSocket-Key is not an upgrade, and answering 101 to it hands the peer a WebSocket
+    // it never negotiated (CWE-287). The order matters as much as the checks - a validation
+    // that runs after the response has gone out is a log line, not a gate.
     if req.method() != &Method::GET {
         return Err(Error::Http("WebSocket upgrade must be a GET".to_string()));
     }
-    let client_key = req
-        .headers()
-        .get("sec-websocket-key")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| Error::Http("missing Sec-WebSocket-Key".to_string()))?
-        .to_string();
+    let header = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok());
+    let has_token = |name: &str, token: &str| {
+        header(name)
+            .map(|value| value.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
+            .unwrap_or(false)
+    };
+    if !has_token("upgrade", "websocket") {
+        return Err(Error::Http(
+            "WebSocket upgrade requires an Upgrade: websocket header".to_string(),
+        ));
+    }
+    if !has_token("connection", "upgrade") {
+        return Err(Error::Http(
+            "WebSocket upgrade requires a Connection: Upgrade header".to_string(),
+        ));
+    }
+    if header("sec-websocket-version") != Some("13") {
+        return Err(Error::Http(
+            "WebSocket upgrade requires Sec-WebSocket-Version: 13".to_string(),
+        ));
+    }
+    let client_key = header("sec-websocket-key")
+        .ok_or_else(|| Error::Http("missing Sec-WebSocket-Key".to_string()))?;
+    if !handshake::is_valid_client_key(client_key) {
+        return Err(Error::Http(
+            "Sec-WebSocket-Key must be base64 of exactly 16 bytes".to_string(),
+        ));
+    }
+    let client_key = client_key.to_string();
     let accept_key = compute_accept_key(&client_key);
     let response = format!(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept_key}\r\n\r\n"
