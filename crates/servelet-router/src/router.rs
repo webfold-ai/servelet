@@ -16,9 +16,9 @@ enum PathSegment {
     Param(String),
     /// `*name` — actix's `{name:.*}` catch-all (e.g. Swagger UI's static-asset server, `/docs/
     /// {_:.*}`): matches every remaining path segment (zero or more), joined back with `/` into
-    /// one captured value. Only meaningful as the LAST segment of a pattern; `parse_pattern`
-    /// doesn't enforce that (a wildcard elsewhere just never matches anything after it, since
-    /// `match_pattern` always treats it as consuming the rest of the path).
+    /// one captured value. Only meaningful as the LAST segment of a pattern: a wildcard
+    /// anywhere else matches nothing (`match_pattern` answers `None` rather than assuming it
+    /// consumes the rest), so the route is a typed 404 instead of a panic.
     Wildcard(String),
 }
 
@@ -62,7 +62,10 @@ fn match_pattern(pattern: &[PathSegment], path: &str) -> Option<Vec<(String, Str
             PathSegment::Param(name) => {
                 params.push((name.clone(), part.to_string()));
             }
-            PathSegment::Wildcard(_) => unreachable!("wildcard is never in the fixed prefix"),
+            // Only a TRAILING wildcard has a meaning (it consumes the rest of the path). A
+            // wildcard in the fixed prefix is a registration mistake, but it arrives here from
+            // a request, so it is answered with no match (a typed 404) rather than a panic.
+            PathSegment::Wildcard(_) => return None,
         }
     }
     if let Some(PathSegment::Wildcard(name)) = pattern.last() {
@@ -105,9 +108,25 @@ struct RouteEntry {
     handler: BoxHandler,
 }
 
+/// What the coordinate fast path stores: the handler AND the key it was registered under.
+///
+/// `CoordMap` is a coordinate-keyed table - it regenerates the key from the address and keeps
+/// no key array - so a lookup returns whatever entry lives at that address. A 64-bit
+/// coordinate is not a proof of identity: two different (method, path) pairs can land on the
+/// same address, and then one request would be dispatched to the other's handler (an
+/// authorisation bypass when the two routes sit behind different middleware). Carrying the key
+/// beside the handler lets the fast path VERIFY the hit before trusting it; on a mismatch it
+/// falls back to the entry walk, which compares real strings.
+#[derive(Clone)]
+struct ExactRoute {
+    method: Method,
+    path: String,
+    handler: BoxHandler,
+}
+
 #[derive(Clone)]
 pub struct Router {
-    routes: Arc<CoordMap<u64, BoxHandler>>,
+    routes: Arc<CoordMap<u64, ExactRoute>>,
     entries: Arc<Vec<RouteEntry>>,
     fallback: Option<BoxHandler>,
     /// Handler-wrapping middleware, applied at dispatch time in registration order — axum's
@@ -145,7 +164,10 @@ impl Router {
         // CoordMap lookup too, so static routes pay zero cost for dynamic routing existing.
         if !pattern.iter().any(|s| matches!(s, PathSegment::Param(_) | PathSegment::Wildcard(_))) {
             let key = route_coord(&method, &path);
-            Arc::make_mut(&mut self.routes).put(key, handler.clone());
+            Arc::make_mut(&mut self.routes).put(
+                key,
+                ExactRoute { method: method.clone(), path: path.clone(), handler: handler.clone() },
+            );
         }
         Arc::make_mut(&mut self.entries).push(RouteEntry { method, path, pattern, handler });
     }
@@ -309,15 +331,22 @@ impl Router {
         }
 
         let key = route_coord(req.method(), req.path());
-        let found = if let Some(handler) = self.routes.get(&key) {
-            Some(handler.clone())
+        // The coordinate hit is a CANDIDATE, not an answer: verify the key the entry was
+        // registered under before dispatching on it (see `ExactRoute`).
+        let fast = self
+            .routes
+            .get(&key)
+            .filter(|entry| entry.method == *req.method() && entry.path == req.path())
+            .map(|entry| entry.handler.clone());
+        let found = if fast.is_some() {
+            fast
         } else {
-            // Fast path missed -- fall back to walking the dynamic-pattern entries (only those
-            // with at least one Param segment; literal-only entries would have hit the CoordMap
-            // above if they existed at all).
+            // Fast path missed (or its address held a different route) -- fall back to the
+            // entry walk, which compares real path strings. A literal entry can be reached
+            // here too: that is exactly the route the fast path failed to verify.
             let path = req.path().to_string();
             self.entries.iter().find_map(|e| {
-                if e.method != *req.method() || !e.pattern.iter().any(|s| matches!(s, PathSegment::Param(_) | PathSegment::Wildcard(_))) {
+                if e.method != *req.method() {
                     return None;
                 }
                 match_pattern(&e.pattern, &path).map(|params| {
@@ -342,7 +371,9 @@ impl Router {
     }
 
     pub fn contains_route(&self, method: &Method, path: &str) -> bool {
-        self.routes.get(&route_coord(method, path)).is_some()
+        self.routes
+            .get(&route_coord(method, path))
+            .is_some_and(|entry| &entry.method == method && entry.path == path)
     }
 }
 
@@ -368,5 +399,52 @@ fn method_coord(method: &Method) -> u64 {
         Method::CONNECT => 8,
         Method::TRACE => 9,
         Method::Other(s) => s.coord(),
+    }
+}
+
+#[cfg(test)]
+mod collision_tests {
+    //! The fast path is a CANDIDATE lookup: `CoordMap` stores by 64-bit address and keeps no
+    //! key, so a collision is a real possibility and the router must not dispatch on it.
+    //! A collision cannot be brute-forced in a test, so it is simulated exactly: another
+    //! route's entry is placed at the target's coordinate, which is what a collision does.
+    //!
+    //! RED on `origin/main`: the fast path returned the stored handler without checking who
+    //! registered it, so `/real` was served by `/impostor`'s handler.
+
+    use super::*;
+
+    fn ok(body: &'static str) -> BoxHandler {
+        Arc::new(move |_req| Box::pin(async move { Response::ok(body) }))
+    }
+
+    async fn body_of(router: &Router, path: &str) -> String {
+        let resp = router
+            .handle(Request::new(Method::GET, path.parse().unwrap()))
+            .await;
+        resp.text().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_coordinate_collision_does_not_dispatch_to_the_wrong_handler() {
+        let mut router = Router::new()
+            .get("/real", |_req| async { Response::ok("real") })
+            .get("/impostor", |_req| async { Response::ok("impostor") });
+        let key = route_coord(&Method::GET, "/real");
+        Arc::make_mut(&mut router.routes).put(
+            key,
+            ExactRoute {
+                method: Method::GET,
+                path: "/impostor".into(),
+                handler: ok("impostor"),
+            },
+        );
+
+        assert_eq!(body_of(&router, "/real").await, "real", "a colliding address must not answer for /real");
+        assert_eq!(
+            body_of(&router, "/impostor").await,
+            "impostor",
+            "the route whose entry was overwritten is still in the entry list"
+        );
     }
 }
