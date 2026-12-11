@@ -7,3 +7,7 @@ commit, and a reproduction. Expect an acknowledgement within a few working days.
 The server crates parse untrusted network input (HTTP/1, WebSocket, URI, cookies, TLS). Findings in
 those parsers are in scope. `crates/servelet-tls/tests/fixtures/` holds a throwaway key and
 certificate for `localhost`, committed on purpose for tests; it protects nothing.
+
+## Contact
+
+Security: security@webfold.ai. Privacy requests: privacy@webfold.ai.
