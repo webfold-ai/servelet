@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use servelet_core::{connection_close, header, Error, Extensions, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, Result, Uri, Version, status_reason};
+use servelet_core::{connection_close, header, Error, Extensions, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, Result, StatusCode, Uri, Version, status_reason};
 use servelet_router::Router;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tracing::Instrument;
@@ -48,7 +48,7 @@ pub use upgrade::{with_upgrade, Connection, Upgraded, UpgradeFn};
 pub use limits::RequestLimits;
 pub use wire::{
     read_request, read_request_with_limits, serve, serve_connection, serve_connection_with_limits, write_chunk,
-    write_response,
+    write_response, write_response_for,
 };
 pub use graceful::serve_gracefully;
 

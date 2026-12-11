@@ -16,7 +16,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use servelet_core::{HeaderValue, Method, Request};
+use servelet_core::{HeaderName, HeaderValue, Method, Request};
 use servelet_ws::{WsLimits, accept_with_limits};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -141,7 +141,7 @@ pub async fn read_handshake_request(stream: &mut TcpStream) -> Option<Request> {
     for line in lines.skip(1) {
         if let Some((k, v)) = line.split_once(':') {
             req = req.with_header(
-                    k.trim().to_string(),
+                    HeaderName::try_from(k.trim()).expect("test handshake header name"),
                     HeaderValue::try_from(v.trim()).expect("test handshake header"),
                 );
         }

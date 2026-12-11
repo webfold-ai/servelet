@@ -3,7 +3,7 @@
 // two crates that now own them; nothing is re-declared or renamed.
 use wirefold::codec::syntax::{AsTerm, SyntaxTerm};
 use servelet_cookie::Cookie;
-use servelet_core::{Response, StatusCode};
+use servelet_core::{HeaderName, IntoHeaderName, Response, StatusCode};
 
 fn builder(status: StatusCode) -> HttpResponseBuilder {
 HttpResponseBuilder { status, headers: servelet_core::HeaderMap::new(), cookies: Vec::new() }
@@ -27,7 +27,7 @@ pub fn new(status: StatusCode) -> Self {
 
 pub fn insert_header(
     &mut self,
-    header: (impl Into<servelet_core::HeaderName>, impl Into<servelet_core::HeaderValue>),
+    header: (impl IntoHeaderName, impl Into<servelet_core::HeaderValue>),
 ) -> &mut Self {
     self.headers.insert(header.0, header.1);
     self
@@ -38,7 +38,7 @@ pub fn insert_header(
 /// headers that can legally repeat).
 pub fn append_header(
     &mut self,
-    header: (impl Into<servelet_core::HeaderName>, impl Into<servelet_core::HeaderValue>),
+    header: (impl IntoHeaderName, impl Into<servelet_core::HeaderValue>),
 ) -> &mut Self {
     self.headers.append(header.0, header.1);
     self
@@ -57,7 +57,9 @@ pub fn cookie(&mut self, cookie: Cookie<'static>) -> &mut Self {
 fn build(&self, status: StatusCode, body: Vec<u8>) -> Response {
     let mut resp = Response::new(status, body);
     for (name, value) in self.headers.iter() {
-        resp.headers_mut().insert(name.to_string(), value.clone());
+        // The source is a HeaderMap, so the name already passed HeaderName's validation.
+        let name = HeaderName::try_from(name).expect("a HeaderMap entry carries a validated name");
+        resp.headers_mut().insert(name, value.clone());
     }
     for cookie in &self.cookies {
         // A cookie that fails validation is a programming error at the builder, not a client

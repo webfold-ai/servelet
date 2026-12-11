@@ -191,9 +191,64 @@ pub fn status_reason(status: StatusCode) -> &'static str {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeaderName(String);
 
+/// Why a [`HeaderName`] was refused: the first byte that is not a `tchar`, and its offset.
+///
+/// RFC 9110 §5.1 defines `field-name` as one or more `tchar` (`"!#$%&'*+-.^_`|~"`, DIGIT,
+/// ALPHA). CR and LF are not `tchar`, which is the header-NAME half of response splitting:
+/// a name carrying them is written as two header lines by every wire loop that emits it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidHeaderName {
+    byte: u8,
+    index: usize,
+}
+
+impl InvalidHeaderName {
+    /// The offending byte.
+    pub fn byte(&self) -> u8 {
+        self.byte
+    }
+
+    /// Its offset in the name.
+    pub fn index(&self) -> usize {
+        self.index
+    }
+}
+
+impl std::fmt::Display for InvalidHeaderName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "invalid header name: byte 0x{:02x} at offset {} is not an HTTP token character",
+            self.byte, self.index
+        )
+    }
+}
+
+impl std::error::Error for InvalidHeaderName {}
+
+impl From<InvalidHeaderName> for Error {
+    fn from(e: InvalidHeaderName) -> Self {
+        Error::Parse(e.to_string())
+    }
+}
+
+/// RFC 9110 §5.1 `tchar`.
+fn is_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+        )
+}
+
 impl HeaderName {
+    /// A name known at compile time. Panics on a name that is not an HTTP token: a bad
+    /// literal is a programming error, and the panic is at the call site, never on the wire.
     pub fn from_static(s: &'static str) -> Self {
-        HeaderName(normalize_header_name(s))
+        match Self::try_from(s) {
+            Ok(name) => name,
+            Err(e) => panic!("invalid static header name {s:?}: {e}"),
+        }
     }
 
     pub fn as_str(&self) -> &str {
@@ -207,15 +262,27 @@ impl AsRef<str> for HeaderName {
     }
 }
 
-impl From<&str> for HeaderName {
-    fn from(value: &str) -> Self {
-        HeaderName(normalize_header_name(value))
+impl TryFrom<&str> for HeaderName {
+    type Error = InvalidHeaderName;
+
+    fn try_from(value: &str) -> std::result::Result<Self, Self::Error> {
+        if value.is_empty() {
+            return Err(InvalidHeaderName { byte: 0, index: 0 });
+        }
+        for (index, &byte) in value.as_bytes().iter().enumerate() {
+            if !is_token_byte(byte) {
+                return Err(InvalidHeaderName { byte, index });
+            }
+        }
+        Ok(HeaderName(normalize_header_name(value)))
     }
 }
 
-impl From<String> for HeaderName {
-    fn from(value: String) -> Self {
-        HeaderName(normalize_header_name(&value))
+impl TryFrom<String> for HeaderName {
+    type Error = InvalidHeaderName;
+
+    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
+        HeaderName::try_from(value.as_str())
     }
 }
 
@@ -223,14 +290,37 @@ impl FromStr for HeaderName {
     type Err = Error;
 
     fn from_str(s: &str) -> Result<Self> {
-        if s.is_empty()
-            || !s
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        {
-            return Err(Error::Parse(format!("bad header name: {s}")));
-        }
-        Ok(HeaderName(normalize_header_name(s)))
+        Ok(HeaderName::try_from(s)?)
+    }
+}
+
+/// What a header-name argument accepts: an already-validated [`HeaderName`], or a string
+/// LITERAL (validated at construction; an invalid literal panics, like
+/// [`HeaderName::from_static`]).
+///
+/// A runtime `String`/`&str` deliberately does NOT implement this: a name built from request
+/// data must go through `HeaderName::try_from` and decide what to do with the error, instead of
+/// reaching the wire unchecked.
+///
+/// ```compile_fail
+/// use servelet_core::HeaderMap;
+/// let attacker_chosen = String::from("x-ok");
+/// let mut headers = HeaderMap::new();
+/// headers.insert(attacker_chosen, "value"); // no IntoHeaderName for String
+/// ```
+pub trait IntoHeaderName {
+    fn into_header_name(self) -> HeaderName;
+}
+
+impl IntoHeaderName for HeaderName {
+    fn into_header_name(self) -> HeaderName {
+        self
+    }
+}
+
+impl IntoHeaderName for &'static str {
+    fn into_header_name(self) -> HeaderName {
+        HeaderName::from_static(self)
     }
 }
 
@@ -519,8 +609,8 @@ impl HeaderMap {
         }
     }
 
-    pub fn insert(&mut self, name: impl Into<HeaderName>, value: impl Into<HeaderValue>) {
-        let name = name.into().0;
+    pub fn insert(&mut self, name: impl IntoHeaderName, value: impl Into<HeaderValue>) {
+        let name = name.into_header_name().0;
         self.inner.put(
             header_coord(&name),
             HeaderEntry {
@@ -530,8 +620,8 @@ impl HeaderMap {
         );
     }
 
-    pub fn append(&mut self, name: impl Into<HeaderName>, value: impl Into<HeaderValue>) {
-        let name = name.into().0;
+    pub fn append(&mut self, name: impl IntoHeaderName, value: impl Into<HeaderValue>) {
+        let name = name.into_header_name().0;
         self.inner.insert_with(
             header_coord(&name),
             HeaderEntry {
@@ -560,6 +650,21 @@ impl HeaderMap {
 
     pub fn contains_key(&self, name: impl AsRef<str>) -> bool {
         self.get(name).is_some()
+    }
+
+    /// Remove every value stored under `name`, returning the first (insertion order is not
+    /// preserved by the coordinate store; multi-value headers are read with [`get_all`](Self::get_all)).
+    /// The stored entry's name is compared before the removal: a coordinate collision must
+    /// never delete a DIFFERENT header.
+    pub fn remove(&mut self, name: impl AsRef<str>) -> Option<HeaderValue> {
+        let wanted = normalize_header_name(name.as_ref());
+        let coord = header_coord(&wanted);
+        if self.inner.get(&coord)?.name != wanted {
+            return None;
+        }
+        self.inner
+            .remove(&coord)
+            .and_then(|mut entry| entry.values.drain(..).next())
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &HeaderValue)> {

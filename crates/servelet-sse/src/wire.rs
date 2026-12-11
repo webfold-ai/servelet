@@ -17,6 +17,7 @@ pub(crate) async fn write_sse_response<W: AsyncWriteExt + Unpin>(
     mut response: Response,
     sse_body: crate::sse::SseBody,
 ) -> Result<()> {
+    response.headers.remove(header::CONTENT_LENGTH);
     response.headers.insert(header::TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
     response.headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
 
