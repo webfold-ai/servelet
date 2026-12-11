@@ -4,7 +4,7 @@
 // 1-16). Nothing is re-declared or renamed.
 use std::sync::Arc;
 
-use servelet_core::{header, parse_uri, Error, HeaderMap, HeaderName, HeaderValue, Method, Response, Result, Uri};
+use servelet_core::{header, parse_uri, Error, HeaderMap, HeaderName, HeaderValue, IntoHeaderName, Method, Response, Result, Uri};
 
 use crate::pool::{connect, connect_fresh};
 use crate::send::{send_request, send_request_streaming, StreamingResponse};
@@ -374,7 +374,7 @@ pub struct RequestBuilder {
 }
 
 impl RequestBuilder {
-    pub fn header(mut self, name: impl Into<HeaderName>, value: impl Into<HeaderValue>) -> Self {
+    pub fn header(mut self, name: impl IntoHeaderName, value: impl Into<HeaderValue>) -> Self {
         self.headers.insert(name, value);
         self
     }
@@ -383,6 +383,9 @@ impl RequestBuilder {
     /// already set (multi-value headers append, `HeaderMap::append` semantics).
     pub fn headers(mut self, headers: &HeaderMap) -> Self {
         for (name, value) in headers.iter() {
+            // The source is a HeaderMap, so every name in it already passed HeaderName's
+            // validation; the expect cannot fire for an entry this type produced.
+            let name = HeaderName::try_from(name).expect("a HeaderMap entry carries a validated name");
             self.headers.append(name, value.clone());
         }
         self
