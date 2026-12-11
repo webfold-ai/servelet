@@ -467,7 +467,10 @@ async fn read_chunked(reader: &mut StreamReader, max: usize) -> Result<Vec<u8>> 
             consume_trailers(reader, max).await?;
             break;
         }
-        if body.len() + chunk_size > max {
+        // `body.len() + chunk_size` overflows on a chunk size of usize::MAX once the body is
+        // non-empty (a panic in a debug build, a wrapped check in release). The subtraction
+        // form refuses the oversized chunk BEFORE anything is added, with no overflow.
+        if chunk_size > max.saturating_sub(body.len()) {
             return Err(too_large(max));
         }
         let chunk = reader.read_exact(chunk_size).await?;

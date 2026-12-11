@@ -233,3 +233,20 @@ async fn a_same_origin_redirect_keeps_credentials() {
         "a same-origin redirect keeps its credentials: {seen:?}"
     );
 }
+
+#[tokio::test]
+async fn a_chunk_size_that_would_overflow_after_a_non_empty_chunk_is_refused() {
+    // The first chunk makes the body non-empty; the second claims usize::MAX. The naive
+    // `body.len() + chunk_size` comparison overflows here (panic in debug, wrap in release).
+    let addr = serve_once(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\naaaa\r\nffffffffffffffff\r\n".to_vec(),
+    )
+    .await;
+    let client = Client::builder().max_response_bytes(1024).build();
+    let err = client
+        .get(format!("http://{addr}/"))
+        .send()
+        .await
+        .expect_err("an impossible chunk size must be refused, not overflow");
+    assert!(err.to_string().contains("limit"), "{err}");
+}
