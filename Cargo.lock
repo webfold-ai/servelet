@@ -315,7 +315,7 @@ dependencies = [
 
 [[package]]
 name = "servelet-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rustls",
  "rustls-native-certs",
@@ -330,18 +330,18 @@ dependencies = [
 
 [[package]]
 name = "servelet-cookie"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "servelet-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "wirefold",
 ]
 
 [[package]]
 name = "servelet-h1"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "servelet-core",
  "servelet-router",
@@ -351,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "servelet-router"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "servelet-core",
  "tokio",
@@ -362,7 +362,7 @@ dependencies = [
 
 [[package]]
 name = "servelet-sse"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "servelet-cookie",
  "servelet-core",
@@ -374,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "servelet-tls"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rustls",
  "rustls-pki-types",
@@ -387,11 +387,11 @@ dependencies = [
 
 [[package]]
 name = "servelet-uri"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "servelet-ws"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "servelet-client",
  "servelet-core",
