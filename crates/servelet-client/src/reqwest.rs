@@ -393,8 +393,7 @@ impl RequestBuilder {
     }
 }
 
-/// One logical request, following redirects (bounded) and threading the client's cookie jar —
-/// what `RequestBuilder::send`'s retry loop calls per attempt.
+/// Follow bounded redirects within one attempt, updating the cookie jar at each hop.
 async fn send_with_redirects(
     client: &Client,
     mut method: Method,
@@ -439,48 +438,40 @@ async fn send_with_redirects(
         let Some(location) = resp.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()) else {
             return Ok(resp);
         };
-        let next_uri = resolve_redirect_uri(&uri, location)?;
-        // Strip authorization and cookies before crossing origins (CWE-201).
-        if !same_origin(&uri, &next_uri) {
-            headers = headers_without(
-                headers,
-                &[header::AUTHORIZATION, header::COOKIE, "proxy-authorization"],
-            );
-        }
+        uri = redirect(&uri, location, &mut headers)?;
         // 303 always becomes GET. Only POST changes on 301/302. Preserve 307/308.
         let status = resp.status().as_u16();
         if status == 303 || ((status == 301 || status == 302) && method == Method::POST) {
             method = Method::GET;
             body = None;
         }
-        uri = next_uri;
     }
     Err(Error::Http(format!("too many redirects (> {})", client.inner.max_redirects)))
 }
 
-/// Compare scheme, case-insensitive host and effective port.
-fn same_origin(a: &Uri, b: &Uri) -> bool {
-    let default_port = if a.scheme_str() == Some("https") { 443 } else { 80 };
-    a.scheme_str() == b.scheme_str()
-        && a.host().map(str::to_ascii_lowercase) == b.host().map(str::to_ascii_lowercase)
-        && a.port_u16().unwrap_or(default_port) == b.port_u16().unwrap_or(default_port)
-}
-
-fn headers_without(mut headers: HeaderMap, drop: &[&str]) -> HeaderMap {
-    for name in drop {
-        headers.remove(name);
+/// Resolve the next hop before deciding whether credentials may follow it.
+fn redirect(base: &Uri, location: &str, headers: &mut HeaderMap) -> Result<Uri> {
+    let next = if location.starts_with("http://") || location.starts_with("https://") {
+        parse_uri(location)?
+    } else {
+        let scheme = base.scheme_str().unwrap_or("http");
+        let authority = crate::send::authority(base);
+        let path = location.strip_prefix('/').unwrap_or(location);
+        parse_uri(&format!("{scheme}://{authority}/{path}"))?
+    };
+    let default_port = if base.scheme_str() == Some("https") { 443 } else { 80 };
+    if base.scheme_str() != next.scheme_str()
+        || base.host().map(str::to_ascii_lowercase) != next.host().map(str::to_ascii_lowercase)
+        || base.port_u16().unwrap_or(default_port) != next.port_u16().unwrap_or(default_port)
+    {
+        for name in [
+            header::AUTHORIZATION, header::COOKIE, "proxy-authorization",
+            "x-webfold-tenant", "x-ptyktos-member", "x-computer-token",
+        ] {
+            headers.remove(name);
+        }
     }
-    headers
-}
-
-fn resolve_redirect_uri(base: &Uri, location: &str) -> Result<Uri> {
-    if location.starts_with("http://") || location.starts_with("https://") {
-        return parse_uri(location);
-    }
-    let scheme = base.scheme_str().unwrap_or("http");
-    let authority = crate::send::authority(base);
-    let path = if location.starts_with('/') { location.to_string() } else { format!("/{location}") };
-    parse_uri(&format!("{scheme}://{authority}{path}"))
+    Ok(next)
 }
 
 #[derive(Clone, Default)]
@@ -587,9 +578,7 @@ pub async fn post(url: impl AsRef<str>) -> Result<Response> {
 
 #[cfg(test)]
 mod hardening_tests {
-    //! The two client-side fixes that are pure functions, tested without a socket. The
-    //! network-shaped ones (trailer consumption, body limits, the redirect itself) are in
-    //! `tests/hardening.rs`.
+    //! In-memory checks. Socket-based coverage lives in tests/hardening.rs.
     use super::*;
 
     #[test]
@@ -614,25 +603,35 @@ mod hardening_tests {
     }
 
     #[test]
-    fn origins_compare_scheme_host_and_effective_port() {
-        let a = parse_uri("http://example.com/x").unwrap();
-        let b = parse_uri("http://example.com:80/y").unwrap();
-        let c = parse_uri("http://other.example.com/y").unwrap();
-        let d = parse_uri("https://example.com/y").unwrap();
-        assert!(same_origin(&a, &b), "the default port is the same port");
-        assert!(!same_origin(&a, &c));
-        assert!(!same_origin(&a, &d), "a scheme change is a different origin");
+    fn same_origin_redirects_preserve_credentials() {
+        check_redirect("/relative", &["one", "two"]);
+        check_redirect("http://EXAMPLE.com:80/y", &["one", "two"]);
     }
 
     #[test]
-    fn headers_without_keeps_everything_else() {
+    fn cross_origin_redirects_strip_all_credentials() {
+        check_redirect("http://other.example.com/y", &[]);
+        check_redirect("https://example.com:80/y", &[]);
+        check_redirect("http://example.com:81/y", &[]);
+    }
+
+    fn check_redirect(target: &str, expected: &[&str]) {
+        let from = parse_uri("http://example.com/x").unwrap();
+        let sensitive = [
+            "Authorization", "Cookie", "Proxy-Authorization",
+            "X-Webfold-Tenant", "X-Ptyktos-Member", "X-Computer-Token",
+        ];
         let mut headers = HeaderMap::new();
-        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer x"));
-        headers.insert(header::COOKIE, HeaderValue::from_static("a=b"));
         headers.insert("x-other", HeaderValue::from_static("kept"));
-        let kept = headers_without(headers, &[header::AUTHORIZATION, header::COOKIE]);
-        assert!(kept.get(header::AUTHORIZATION).is_none());
-        assert!(kept.get(header::COOKIE).is_none());
-        assert_eq!(kept.get("x-other").unwrap().to_str().unwrap(), "kept");
+        for name in sensitive {
+            headers.append(name, HeaderValue::from_static("one"));
+            headers.append(name, HeaderValue::from_static("two"));
+        }
+        redirect(&from, target, &mut headers).unwrap();
+        for name in sensitive {
+            let values = headers.get_all(name).iter().map(|v| v.to_str().unwrap());
+            assert!(values.eq(expected.iter().copied()), "{target} {name}");
+        }
+        assert_eq!(headers.get("x-other").unwrap().as_bytes(), b"kept");
     }
 }
