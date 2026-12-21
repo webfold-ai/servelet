@@ -6,7 +6,7 @@ A set of small Rust crates for building an HTTP server. Each crate does one job.
 
 ## Status
 
-Preview. The workspace is version 0.1.0 (`publish = false`; not on crates.io). Nine crates exist: `servelet-core`, `-router`, `-h1`, `-tls`, `-cookie`, `-sse`, `-uri`, `-client` and `-ws`. Their code was moved unchanged out of an earlier, larger server. The move is recorded in [`docs/EXTRACTION.md`](docs/EXTRACTION.md) and checked by `scripts/verify_move.py`. Crates listed in the plan but not present yet include HTTP/2, OpenAPI, ACME, and the CORS, limits, static-file and authentication layers.
+Preview. The workspace manifest declares 0.1.1 (`publish = false`). The [HTTP/1 repeated-field change](CHANGELOG.md#unreleased) is unreleased and absent from the v0.1.1 tag. Nine crates exist: `servelet-core`, `-router`, `-h1`, `-tls`, `-cookie`, `-sse`, `-uri`, `-client` and `-ws`. Their code was moved unchanged out of an earlier, larger server. The move is recorded in [`docs/EXTRACTION.md`](docs/EXTRACTION.md) and checked by `scripts/verify_move.py`. Crates listed in the plan but not present yet include HTTP/2, OpenAPI, ACME, and the CORS, limits, static-file and authentication layers.
 
 This README change did not build or run the tests (not verified). The earlier README reported `scripts/gates.sh` passing; no receipt is committed for that.
 

@@ -419,12 +419,12 @@ pub async fn serve_connection_with_limits<S: AsyncRead + AsyncWrite + Unpin + Se
     let _ = reader.shutdown().await;
 }
 
+/// Read one HTTP/1 request with default limits. See [repeated fields](crate#repeated-request-fields).
 pub async fn read_request(stream: &mut TcpStream) -> Result<Request> {
     read_request_with_limits(stream, crate::limits::RequestLimits::default()).await
 }
 
-/// [`read_request`] under caller-stated ceilings — the single-request read a proxy uses when it
-/// is reading a request it is going to forward rather than serve.
+/// Like [`read_request`] with caller-supplied limits and the same [field rules](crate#repeated-request-fields).
 pub async fn read_request_with_limits(
     stream: &mut TcpStream,
     limits: crate::limits::RequestLimits,
