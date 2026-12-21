@@ -1,21 +1,20 @@
-// DEVIATION, the `use` lines only: biota's `kernel.rs` had them at the top of the file (lines
-// 1-16). Nothing is re-declared or renamed.
 use std::io;
 use std::str;
 
-// `connection_close` lives in servelet-core, not in servelet-h1. A previous pass put it in
-// h1 on the reasoning that a client must not depend on the server stack to read one header —
-// that reasoning is right, and h1 is the wrong answer to it, because h1 *is* the server stack.
-// `servelet-core` is already a dependency of this crate, so hoisting it there satisfies the
-// constraint instead of violating it. One expression, two call sites, one answer.
 use servelet_core::{connection_close, header, Error, Extensions, HeaderMap, HeaderName, HeaderValue, Method, Response, Result, StatusCode, Uri, Version};
 
-use crate::pool::{identity_for, pool_put, PooledConn};
+use crate::pool::{identity_for, pool_put};
 use crate::stream::{Stream, StreamReader};
 
-/// Write the request line, headers, and body — shared by the buffered (`send_request`) and
-/// streaming (`send_request_streaming`) paths; they only diverge on how the RESPONSE body gets
-/// read, never on how the request itself goes out.
+/// Use only explicit ports in Host and relative redirect URLs.
+pub(crate) fn authority(uri: &Uri) -> String {
+    let host = uri.host().unwrap_or_default();
+    match uri.port_u16() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    }
+}
+
 async fn write_request(
     stream: &mut Stream,
     method: &Method,
@@ -24,23 +23,13 @@ async fn write_request(
     body: &Option<Vec<u8>>,
 ) -> Result<()> {
     let path = uri.path_and_query();
-    let host = uri.host().unwrap_or("");
-    let authority = match uri.port_u16() {
-        Some(p) => format!("{}:{}", host, p),
-        None => host.to_string(),
-    };
-
-    // An explicit `Host` header in the map wins over the URI-derived one (reqwest/pingora
-    // semantics). A proxy that forwards requests verbatim depends on this: SigV4 signs the
-    // exact `Host` the client sent, so the upstream must see that same value or the signature
-    // fails (this is what nginx's port-stripping `proxy_set_header Host $host` broke).
-    let has_host = headers.contains_key("host");
     stream
         .write_all(format!("{} {} HTTP/1.1\r\n", method, path).as_bytes())
         .await?;
-    if !has_host {
+    // Preserve an explicit Host exactly, including the port used by signed requests.
+    if !headers.contains_key("host") {
         stream
-            .write_all(format!("Host: {}\r\n", authority).as_bytes())
+            .write_all(format!("Host: {}\r\n", authority(uri)).as_bytes())
             .await?;
     }
     stream
@@ -92,48 +81,37 @@ struct ResponseHead {
 const MAX_HEAD_LINE: usize = 64 * 1024;
 const MAX_HEAD_LINES: usize = 256;
 
+async fn head_line<'a>(reader: &'a mut StreamReader, count: &mut usize) -> Result<&'a [u8]> {
+    *count += 1;
+    if *count > MAX_HEAD_LINES {
+        return Err(Error::Parse(format!("response head of more than {MAX_HEAD_LINES} lines")));
+    }
+    Ok(reader.read_line_limited(MAX_HEAD_LINE).await?)
+}
+
+fn end_of_headers(line: &[u8]) -> bool {
+    matches!(line, b"" | b"\r\n" | b"\n")
+}
+
 async fn read_response_head(reader: &mut StreamReader) -> Result<ResponseHead> {
-    // Skip informational (1xx) interim responses — most importantly `100 Continue` (hyper
-    // sends it when the upstream receives `Expect: 100-continue`) — and read the REAL response.
-    // Treating an interim 100 as the final response poisons the keepalive pool: the actual
-    // response stays unread in the connection and the next request on that connection reads
-    // garbage (garage's "error reading a body" signature).
-    let mut head_lines = 0usize;
+    // Count interim heads and the final response against one shared limit.
+    let mut lines = 0;
     let (version, status) = loop {
-        head_lines += 1;
-        if head_lines > MAX_HEAD_LINES {
-            return Err(Error::Parse(format!("response head of more than {MAX_HEAD_LINES} lines")));
-        }
-        let raw = reader.read_line_limited(MAX_HEAD_LINE).await?;
+        let raw = head_line(reader, &mut lines).await?;
         let line = str::from_utf8(raw).map_err(|e| Error::Parse(e.to_string()))?;
-        let (v, s) = parse_status_line(line)?;
-        if s.is_informational() {
-            // Consume the interim response's header block (terminated by a blank line).
-            loop {
-                head_lines += 1;
-                if head_lines > MAX_HEAD_LINES {
-                    return Err(Error::Parse(format!("response head of more than {MAX_HEAD_LINES} lines")));
-                }
-                let l = reader.read_line_limited(MAX_HEAD_LINE).await?;
-                if l.is_empty() || l == b"\r\n" || l == b"\n" {
-                    break;
-                }
-            }
-            continue;
+        let (version, status) = parse_status_line(line)?;
+        if !status.is_informational() {
+            break (version, status);
         }
-        break (v, s);
+        while !end_of_headers(head_line(reader, &mut lines).await?) {}
     };
 
     let mut headers = HeaderMap::new();
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
     loop {
-        head_lines += 1;
-        if head_lines > MAX_HEAD_LINES {
-            return Err(Error::Parse(format!("response head of more than {MAX_HEAD_LINES} lines")));
-        }
-        let raw = reader.read_line_limited(MAX_HEAD_LINE).await?;
-        if raw.is_empty() || raw == b"\r\n" || raw == b"\n" {
+        let raw = head_line(reader, &mut lines).await?;
+        if end_of_headers(raw) {
             break;
         }
         let line = str::from_utf8(raw).map_err(|e| Error::Parse(e.to_string()))?;
@@ -181,7 +159,7 @@ async fn consume_trailers(reader: &mut StreamReader, max: usize) -> Result<()> {
     let mut total = 0usize;
     loop {
         let line = reader.read_line_limited(MAX_HEAD_LINE).await?;
-        if line.is_empty() || line == b"\r\n" || line == b"\n" {
+        if end_of_headers(line) {
             return Ok(());
         }
         total += line.len();
@@ -205,70 +183,50 @@ fn parse_chunk_size(line: &[u8]) -> Result<usize> {
 }
 
 pub(crate) async fn send_request(
-    mut stream: Stream,
+    stream: Stream,
     method: Method,
     uri: &Uri,
     headers: HeaderMap,
     body: Option<Vec<u8>>,
-    max_response_bytes: usize,
+    max: usize,
 ) -> Result<Response> {
-    write_request(&mut stream, &method, uri, &headers, &body).await?;
-    let mut reader = stream.into_reader();
-    let head = read_response_head(&mut reader).await?;
-
-    // Only a DEFINITE-length body (no body at all, Content-Length, or a chunked terminator) means
-    // the connection is genuinely still usable afterward — the "read to end" fallback below means
-    // there was no length information at all, which in practice means the peer intends to close
-    // the connection once the body is sent, so pooling that stream would just hand back a socket
-    // that's already going away.
-    let (body, poolable) = if head.status == StatusCode::NO_CONTENT
-        || head.status == StatusCode::NOT_MODIFIED
-        || head.status.is_informational()
-        || method == Method::HEAD
-    {
-        // HEAD responses never carry a body (RFC 9110 §9.3.2) — even when the upstream's
-        // headers claim a Content-Length. Without this, a length-less HEAD response falls into
-        // the `read_to_end` fallback and blocks forever on the keep-alive connection.
-        (Vec::new(), true)
-    } else if head.chunked {
-        (read_chunked(&mut reader, max_response_bytes).await?, true)
-    } else if let Some(len) = head.content_length {
-        // The declared length is checked BEFORE the allocation: an 18-exabyte
-        // Content-Length must never become an allocation request.
-        if len > max_response_bytes {
-            return Err(too_large(max_response_bytes));
+    let head_only = method == Method::HEAD;
+    let mut response = send_request_streaming(stream, method, uri, headers, body, max).await?;
+    if head_only {
+        // A HEAD response can advertise a length without sending that many bytes.
+        response.framing = BodyFraming::None;
+    }
+    let body = match response.framing {
+        BodyFraming::None => Vec::new(),
+        BodyFraming::ContentLength(len) if len > max => return Err(too_large(max)),
+        BodyFraming::ContentLength(len) => response.reader.read_exact(len).await?,
+        BodyFraming::Chunked => response.drain_chunks().await?,
+        BodyFraming::UntilEof => {
+            // Buffered reads can confirm EOF even at the exact limit.
+            let mut buf = Vec::new();
+            read_to_end_bounded(&mut response.reader, &mut buf, max).await?;
+            buf
         }
-        let b = if len > 0 { reader.read_exact(len).await? } else { Vec::new() };
-        (b, true)
-    } else {
-        let mut buf = Vec::new();
-        read_to_end_bounded(&mut reader, &mut buf, max_response_bytes).await?;
-        (buf, false)
     };
 
-    // Return the connection to the pool if the response as a whole allows reuse: a definite-
-    // length body (above), HTTP/1.1 (matches this crate's own server-side keep-alive default,
-    // `serve()`'s `connection_close` check), and neither side said `Connection: close`.
-    if poolable && head.version != Version::HTTP_10 && !connection_close(&head.headers) {
-        let (stream, leftover) = reader.into_inner();
+    // Reuse requires definite framing, a persistent connection and no surplus bytes.
+    if !matches!(response.framing, BodyFraming::UntilEof)
+        && response.version != Version::HTTP_10
+        && !connection_close(&response.headers)
+    {
+        let (stream, leftover) = response.reader.into_inner();
         if leftover.is_empty() {
             if let Ok(identity) = identity_for(uri) {
-                pool_put(&identity, PooledConn { stream, leftover });
+                pool_put(&identity, stream);
             }
         }
-        // A non-empty leftover means the peer sent extra bytes we haven't consumed (unusual for
-        // a non-pipelined client, but possible) — there's no plumbing to hand them to whatever
-        // uses this connection next, so the connection is simply dropped/closed here instead of
-        // risking a corrupted next read. Honest, not silent: this is exactly the situation
-        // `into_inner`'s own doc calls out.
     }
-
     Ok(Response {
-        status: head.status,
-        version: head.version,
-        headers: head.headers,
+        status: response.status,
+        version: response.version,
+        headers: response.headers,
         body,
-        url: uri.clone(),
+        url: response.url,
         extensions: Extensions::new(),
     })
 }
@@ -282,10 +240,8 @@ enum BodyFraming {
     UntilEof,
 }
 
-/// A response whose body has NOT been read yet — `reqwest::Response::chunk`/`bytes_stream`'s
-/// equivalent. Never pools its connection (a caller can stop draining partway through; pooling
-/// would then hand the next request a stream mid-body), a deliberate, conservative simplicity
-/// over squeezing pooling out of the streaming path too.
+/// Public streaming reads never return the connection to the pool because callers
+/// can drop the response before reaching the end of a body.
 pub struct StreamingResponse {
     status: StatusCode,
     version: Version,
@@ -323,42 +279,16 @@ impl StreamingResponse {
     /// body reads whatever's available up to 64KiB until EOF.
     pub async fn chunk(&mut self) -> Result<Option<Vec<u8>>> {
         const MAX_CHUNK: usize = 64 * 1024;
+        // Check the remaining budget before allocation, even for a usize::MAX chunk.
         let room = self.max.saturating_sub(self.read);
-        match &mut self.framing {
-            BodyFraming::None => Ok(None),
-            BodyFraming::ContentLength(remaining) => {
-                if *remaining == 0 {
-                    return Ok(None);
-                }
-                if room == 0 {
-                    return Err(too_large(self.max));
-                }
-                // `read_some`, not `read_exact` — the latter blocks until the FULL requested
-                // amount arrives, which would silently coalesce however many real TCP segments
-                // the body came in into one chunk for any body under `MAX_CHUNK` (the common
-                // case). Returning whatever's actually available right now is the point of
-                // streaming at all.
-                let take = (*remaining).min(MAX_CHUNK).min(room);
-                let mut buf = vec![0u8; take];
-                let n = self.reader.read_some(take, &mut buf).await?;
-                if n == 0 {
-                    return Err(Error::Io(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        format!("connection closed with {remaining} content-length bytes still expected"),
-                    )));
-                }
-                buf.truncate(n);
-                *remaining -= n;
-                self.read += n;
-                Ok(Some(buf))
-            }
+        let take = match self.framing {
+            BodyFraming::None | BodyFraming::ContentLength(0) => return Ok(None),
+            BodyFraming::ContentLength(remaining) => remaining.min(MAX_CHUNK).min(room),
+            BodyFraming::UntilEof => MAX_CHUNK.min(room),
             BodyFraming::Chunked => {
-                let raw = self.reader.read_line_limited(MAX_HEAD_LINE).await?;
-                let size = parse_chunk_size(raw)?;
+                let line = self.reader.read_line_limited(MAX_HEAD_LINE).await?;
+                let size = parse_chunk_size(line)?;
                 if size == 0 {
-                    // The trailer block belongs to this response: consuming it is what makes
-                    // the connection state clean. (This path never pools, but a caller that
-                    // hands the stream on must not inherit a trailer as its next head.)
                     consume_trailers(&mut self.reader, self.max).await?;
                     self.framing = BodyFraming::None;
                     return Ok(None);
@@ -367,32 +297,40 @@ impl StreamingResponse {
                     return Err(too_large(self.max));
                 }
                 let data = self.reader.read_exact(size).await?;
-                self.reader.read_line_limited(MAX_HEAD_LINE).await?; // trailing CRLF after the chunk data
+                self.reader.read_line_limited(MAX_HEAD_LINE).await?; // trailing CRLF
                 self.read += size;
-                Ok(Some(data))
+                return Ok(Some(data));
             }
-            BodyFraming::UntilEof => {
-                if room == 0 {
-                    return Err(too_large(self.max));
-                }
-                let take = MAX_CHUNK.min(room);
-                let mut buf = vec![0u8; take];
-                let n = self.reader.read_some(take, &mut buf).await?;
-                if n == 0 {
-                    self.framing = BodyFraming::None;
-                    Ok(None)
-                } else {
-                    buf.truncate(n);
-                    self.read += n;
-                    Ok(Some(buf))
-                }
-            }
+        };
+        if take == 0 {
+            return Err(too_large(self.max));
         }
+        // Return available bytes immediately instead of waiting to fill the buffer.
+        let mut buf = vec![0u8; take];
+        let n = self.reader.read_some(take, &mut buf).await?;
+        if let BodyFraming::ContentLength(remaining) = &mut self.framing {
+            if n == 0 {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("connection closed with {remaining} content-length bytes still expected"),
+                )));
+            }
+            *remaining -= n;
+        } else if n == 0 {
+            self.framing = BodyFraming::None;
+            return Ok(None);
+        }
+        buf.truncate(n);
+        self.read += n;
+        Ok(Some(buf))
     }
 
-    /// Drain every remaining chunk into one buffer — for callers that started streaming but
-    /// decide midway they want the whole thing after all.
+    /// Drain every remaining chunk into one buffer.
     pub async fn bytes(mut self) -> Result<Vec<u8>> {
+        self.drain_chunks().await
+    }
+
+    async fn drain_chunks(&mut self) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         while let Some(chunk) = self.chunk().await? {
             out.extend_from_slice(&chunk);
@@ -454,28 +392,4 @@ fn parse_status_line(line: &str) -> Result<(Version, StatusCode)> {
         .parse::<u16>()
         .map_err(|e| Error::Parse(format!("bad status code: {e}")))?;
     Ok((version, StatusCode::from_u16(code)?))
-}
-
-async fn read_chunked(reader: &mut StreamReader, max: usize) -> Result<Vec<u8>> {
-    let mut body = Vec::new();
-    loop {
-        let raw = reader.read_line_limited(MAX_HEAD_LINE).await?;
-        let chunk_size = parse_chunk_size(raw)?;
-        if chunk_size == 0 {
-            // Trailers are part of this message; consuming them before the connection is
-            // pooled keeps the next request from reading a trailer as its response head.
-            consume_trailers(reader, max).await?;
-            break;
-        }
-        // `body.len() + chunk_size` overflows on a chunk size of usize::MAX once the body is
-        // non-empty (a panic in a debug build, a wrapped check in release). The subtraction
-        // form refuses the oversized chunk BEFORE anything is added, with no overflow.
-        if chunk_size > max.saturating_sub(body.len()) {
-            return Err(too_large(max));
-        }
-        let chunk = reader.read_exact(chunk_size).await?;
-        body.extend_from_slice(&chunk);
-        reader.read_line_limited(MAX_HEAD_LINE).await?;
-    }
-    Ok(body)
 }
