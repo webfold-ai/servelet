@@ -2,6 +2,27 @@
 
 All notable changes are documented in this file.
 
+## Unreleased
+
+### HTTP/1 request compatibility
+
+`servelet-h1` now retains repeated `authorization`, `x-webfold-tenant`,
+`x-ptyktos-member` and `x-computer-token` fields in both direct reads and
+routed requests. Names are case insensitive. Previously the last field won.
+For these names, `HeaderMap::get` now returns the first value and `get_all`
+returns all values in per-name wire order. Iteration emits and `len` counts
+each value. Order across names is unspecified. `remove` returns the first
+value and deletes every occurrence. Single fields, other names, response
+decoding and framing checks are unchanged. A comma-joined value remains one field.
+
+**Migration.** Audit handlers and proxies before upgrading. A single lookup
+can select a different value and a forwarding loop can now send duplicates.
+For each required identity, use `get_all` to require exactly one value, even
+when repeated values agree. Check its syntax and binding to the authenticated
+caller before use or forwarding. The decoder does not enforce identity policy.
+For Webfold tenants accept only `x-webfold-tenant` and reject the retired field
+whenever present, including alongside the current name.
+
 ## [0.1.1] - 2026-12-15
 
 ### Dependencies

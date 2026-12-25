@@ -129,18 +129,9 @@ async fn read_request_buffered<R: AsyncReadExt + AsyncWriteExt + Unpin>(
         let name = n.parse::<HeaderName>()?;
         let value = v.trim().parse::<HeaderValue>()?;
         if name.as_str() == header::CONTENT_LENGTH {
-            // HARDENING (request smuggling, duplicate Content-Length): the moved code
-            // overwrote `content_length` on every occurrence, so a request carrying
-            // `Content-Length: 5` and `Content-Length: 500` was served with the LAST value and
-            // no complaint. Two values that agree are harmless and are accepted; two that
-            // disagree are the shape of a smuggling attempt and are refused. RFC 9112 §6.3.
-            //
-            // HARDENING (request smuggling, unparseable Content-Length): a value that is not a
-            // number used to parse to `None`, and the catch-all arm then OVERWROTE an earlier
-            // valid length with it - `Content-Length: 5` followed by `Content-Length: abc` read
-            // as "no body", the five body bytes stayed in the socket, and the keep-alive loop
-            // parsed them as the next request. RFC 9110 §8.6 is `1*DIGIT`, so anything else is
-            // refused, and a later header can never reset a valid one to `None`.
+            // Require decimal lengths that agree (RFC 9110 §8.6, RFC 9112 §6.3).
+            // A later malformed or conflicting field must never reset an earlier
+            // length and leave body bytes to be parsed as a second request.
             let raw = value.to_str().unwrap_or("");
             if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(Error::Parse(
@@ -168,7 +159,14 @@ async fn read_request_buffered<R: AsyncReadExt + AsyncWriteExt + Unpin>(
                 te_chunked = true;
             }
         }
-        headers.insert(name, value);
+        // Handlers must see every identity field to reject ambiguous credentials.
+        // Preserve the existing replacement behavior for unrelated fields.
+        match name.as_str() {
+            header::AUTHORIZATION | "x-webfold-tenant" | "x-ptyktos-member" | "x-computer-token" => {
+                headers.append(name, value);
+            }
+            _ => headers.insert(name, value),
+        }
     }
 
     // HARDENING (request smuggling, Content-Length + Transfer-Encoding): the moved code set
@@ -421,12 +419,12 @@ pub async fn serve_connection_with_limits<S: AsyncRead + AsyncWrite + Unpin + Se
     let _ = reader.shutdown().await;
 }
 
+/// Read one HTTP/1 request with default limits. See [repeated fields](crate#repeated-request-fields).
 pub async fn read_request(stream: &mut TcpStream) -> Result<Request> {
     read_request_with_limits(stream, crate::limits::RequestLimits::default()).await
 }
 
-/// [`read_request`] under caller-stated ceilings — the single-request read a proxy uses when it
-/// is reading a request it is going to forward rather than serve.
+/// Like [`read_request`] with caller-supplied limits and the same [field rules](crate#repeated-request-fields).
 pub async fn read_request_with_limits(
     stream: &mut TcpStream,
     limits: crate::limits::RequestLimits,
