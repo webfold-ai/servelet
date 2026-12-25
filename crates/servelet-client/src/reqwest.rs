@@ -1,23 +1,12 @@
-// -- Reqwest face: client -----------------------------------------------
-
-// DEVIATION, the `use` lines only: biota's `kernel.rs` had them at the top of the file (lines
-// 1-16). Nothing is re-declared or renamed.
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use servelet_core::{header, parse_uri, Error, HeaderMap, HeaderName, HeaderValue, IntoHeaderName, Method, Response, Result, Uri};
 
 use crate::pool::{connect, connect_fresh};
 use crate::send::{send_request, send_request_streaming, StreamingResponse};
 
-/// Small non-cryptographic PRNG step for the multipart boundary -- the same five lines, from
-/// the same place: `transport`'s `http_client.rs` (Ptyktos/transport, rev pinned in biota's
-/// `http-server/Cargo.toml:31`), which `kernel.rs:3221` re-exported rather than owning.
-///
-/// DEVIATION, and the reason is a number, not a taste: `transport` is a git dependency whose
-/// tree is far larger than this crate's whole reason to exist, and the census (section 7)
-/// measured `transport` at ZERO hits in the client's span. Five lines of a public-domain mixing
-/// function is not worth a dependency that pulls a TLS stack and a load balancer in behind it
-/// (rule 6). Same algorithm, same constants, byte-identical output.
+/// Non-cryptographic multipart boundary mixer from transport (see docs/EXTENSIONS.md §5).
 fn splitmix64(x: u64) -> u64 {
     let x = x.wrapping_add(0x9E3779B97F4A7C15);
     let z = (x ^ (x >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
@@ -25,94 +14,64 @@ fn splitmix64(x: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// A retry policy for transient (connect/IO) failures — never retried on an application-level
-/// HTTP status (a 5xx is a real answer from the server, not a transport failure), matching a
-/// conservative default: retrying blind on 5xx risks duplicating a non-idempotent POST's effect.
+/// Retry transport failures. HTTP responses, including 5xx, end the retry loop.
 #[derive(Clone, Copy, Debug)]
 pub struct RetryPolicy {
     pub max_attempts: usize,
-    pub backoff: std::time::Duration,
+    pub backoff: Duration,
 }
 
 impl RetryPolicy {
-    pub fn new(max_attempts: usize, backoff: std::time::Duration) -> Self {
+    pub fn new(max_attempts: usize, backoff: Duration) -> Self {
         RetryPolicy { max_attempts: max_attempts.max(1), backoff }
     }
 }
 
-/// One stored cookie's RFC 6265 attributes (beyond name/value) — `Path` (default `/`),
-/// `Expires`/`Max-Age` (collapsed to one absolute expiry point, `Max-Age` taking precedence per
-/// §5.3), `Secure`, `HttpOnly`. `Domain` isn't tracked per-cookie: this jar already partitions
-/// storage by domain at the outer map, an honest simplification versus full domain-matching
-/// (subdomain inheritance via a `Domain=` attribute isn't modeled).
+/// Cookie attributes for one exact domain. Max-Age takes precedence over Expires.
+/// Domain-based inheritance is unsupported.
 #[derive(Clone, Debug)]
 pub struct StoredCookie {
     value: String,
     path: String,
-    expires_at: Option<std::time::SystemTime>,
+    expires_at: Option<SystemTime>,
     secure: bool,
-    // Parsed and stored for spec completeness; unread because `HttpOnly` only gates
-    // JavaScript access to a cookie, which has no meaning for this Rust HTTP client (there is
-    // no scripting layer here to deny) — it would matter if this jar were ever exposed to one.
+    // Retain HttpOnly even though this client has no scripting layer.
     #[allow(dead_code)]
     http_only: bool,
 }
 
 impl StoredCookie {
     pub fn is_expired(&self) -> bool {
-        self.expires_at.map(|t| std::time::SystemTime::now() > t).unwrap_or(false)
+        self.expires_at.is_some_and(|t| SystemTime::now() > t)
     }
 }
 
-/// RFC 6265 §5.1.4 cookie-path matching: `cookie_path` must be a prefix of `request_path`, and
-/// either they're equal, `cookie_path` ends in `/`, or the next character in `request_path`
-/// after the shared prefix is `/`.
+/// Match a cookie path at a slash boundary (RFC 6265 §5.1.4).
 pub fn cookie_path_matches(cookie_path: &str, request_path: &str) -> bool {
-    if !request_path.starts_with(cookie_path) {
-        return false;
-    }
-    cookie_path.len() == request_path.len() || cookie_path.ends_with('/') || request_path.as_bytes().get(cookie_path.len()) == Some(&b'/')
+    request_path.strip_prefix(cookie_path).is_some_and(|rest| {
+        rest.is_empty() || cookie_path.ends_with('/') || rest.starts_with('/')
+    })
 }
 
-/// Parse an RFC 7231 IMF-fixdate (`Set-Cookie`'s `Expires` format, e.g. "Wed, 21 Oct 2015
-/// 07:28:00 GMT") into a `SystemTime`. The two legacy formats (RFC 850, `asctime`) aren't
-/// handled — an honest reduction; IMF-fixdate is what every modern server actually sends.
-pub fn parse_http_date(s: &str) -> Option<std::time::SystemTime> {
-    let rest = s.trim().split_once(", ")?.1;
-    let mut parts = rest.split_whitespace();
-    let day: u64 = parts.next()?.parse().ok()?;
-    let month = match parts.next()? {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    };
+/// Parse an IMF-fixdate cookie expiry, clamping pre-epoch dates to the Unix epoch.
+pub fn parse_http_date(s: &str) -> Option<SystemTime> {
+    let mut parts = s.trim().split_once(", ")?.1.split_whitespace();
+    let day = parts.next()?.parse().ok()?;
+    let name = parts.next()?;
+    let month = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec"
+        .split_whitespace()
+        .position(|m| m == name)? as u64 + 1;
     let year: u64 = parts.next()?.parse().ok()?;
     let mut time_parts = parts.next()?.split(':');
     let hour: u64 = time_parts.next()?.parse().ok()?;
     let min: u64 = time_parts.next()?.parse().ok()?;
     let sec: u64 = time_parts.next()?.parse().ok()?;
 
-    let days = days_from_civil(year, month, day);
-    let secs = days * 86400 + (hour * 3600 + min * 60 + sec) as i64;
-    if secs < 0 {
-        return Some(std::time::SystemTime::UNIX_EPOCH);
-    }
-    Some(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs as u64))
+    let secs = epoch_seconds(year, month, day, hour, min, sec);
+    Some(UNIX_EPOCH + Duration::from_secs(secs.max(0) as u64))
 }
 
-/// Parse an RFC 3339 timestamp (`2026-07-07T02:39:45+10:00`, `...Z`, or with fractional
-/// seconds `...45.123+10:00`) into epoch MILLISECONDS. Reuses the same `days_from_civil`
-/// civil-calendar math `parse_http_date` uses — one date primitive, two textual formats.
+/// Parse an RFC 3339 timestamp with optional fractional seconds into epoch milliseconds.
 pub fn parse_rfc3339(s: &str) -> Option<i64> {
     let s = s.trim();
     let (date, rest) = s.split_once('T')?;
@@ -149,107 +108,80 @@ pub fn parse_rfc3339(s: &str) -> Option<i64> {
     };
     let sec: u64 = sec_str.parse().ok()?;
 
-    let days = days_from_civil(year, month, day);
-    let local_secs = days * 86400 + (hour * 3600 + min * 60 + sec) as i64;
-    let utc_secs = local_secs - offset_secs;
-    Some(utc_secs * 1000 + ms)
+    let local_secs = epoch_seconds(year, month, day, hour, min, sec);
+    Some((local_secs - offset_secs) * 1000 + ms)
 }
 
-/// Howard Hinnant's `days_from_civil` — days since the Unix epoch (1970-01-01) for a given
-/// (year, month, day), proleptic Gregorian, valid for any year. Verified below against the
-/// well-known reference "2000-01-01T00:00:00Z = 946684800".
-fn days_from_civil(y: u64, m: u64, d: u64) -> i64 {
+// Howard Hinnant's days_from_civil, followed by the time of day.
+fn epoch_seconds(y: u64, m: u64, d: u64, hour: u64, min: u64, sec: u64) -> i64 {
     let y = y as i64 - if m <= 2 { 1 } else { 0 };
     let era = (if y >= 0 { y } else { y - 399 }) / 400;
     let yoe = (y - era * 400) as u64;
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe as i64 - 719468
+    let days = era * 146097 + doe as i64 - 719468;
+    days * 86400 + (hour * 3600 + min * 60 + sec) as i64
 }
 
-/// A cookie jar — store-and-replay of `Set-Cookie`/`Cookie`, keyed by domain, respecting RFC
-/// 6265's `Path`/`Expires`/`Max-Age`/`Secure`/`HttpOnly` attributes (not just name=value).
-// The outer (per-domain) map uses `wirefold::Table` -- the framework's own map face, the
-// same primitive `crate::runtime::cache::Cache`/`crate::runtime::metrics::Registry`/`crate::runtime::cluster::Cluster` key on elsewhere in this
-// crate. The inner (per-domain cookie-name) map stays a plain `HashMap`: small (a handful of
-// cookies per domain) and read-modify-write on every `Set-Cookie`, where std's
-// `entry().or_default()` fits better than `Table`'s insert/overwrite-only API.
+/// Store cookies by exact domain and name, applying expiry, path and Secure on replay.
 #[derive(Debug, Default)]
 pub struct CookieJar {
     by_domain: wirefold::Table<String, std::collections::HashMap<String, StoredCookie>>,
 }
 
 impl CookieJar {
-    /// Parse one `Set-Cookie` header value (name=value plus all its attributes) and store or
-    /// delete it. An explicitly-expired cookie (`Max-Age<=0` or a past `Expires`) is REMOVED
-    /// from the jar — RFC 6265's own deletion mechanism, not a silent no-op.
+    /// Store one Set-Cookie field. Explicit expiry deletes the cookie.
     pub fn store(&mut self, domain: &str, set_cookie: &str) {
         let mut segments = set_cookie.split(';');
-        let Some(pair) = segments.next() else { return };
-        let Some((name, value)) = pair.trim().split_once('=') else { return };
-        let (name, value) = (name.trim().to_string(), value.trim().to_string());
-
-        let mut path = "/".to_string();
-        let mut expires_at: Option<std::time::SystemTime> = None;
+        let Some((name, value)) = segments.next().and_then(|s| s.split_once('=')) else {
+            return;
+        };
+        let mut cookie = StoredCookie {
+            value: value.trim().to_string(),
+            path: "/".to_string(),
+            expires_at: None,
+            secure: false,
+            http_only: false,
+        };
         let mut max_age: Option<i64> = None;
-        let mut secure = false;
-        let mut http_only = false;
-
         for attr in segments {
-            let attr = attr.trim();
-            if attr.is_empty() {
-                continue;
-            }
-            let (key, val) = match attr.split_once('=') {
-                Some((k, v)) => (k.trim(), Some(v.trim())),
-                None => (attr, None),
-            };
-            match key.to_ascii_lowercase().as_str() {
-                "path" => {
-                    if let Some(v) = val {
-                        path = v.to_string();
-                    }
-                }
-                "expires" => {
-                    if let Some(v) = val {
-                        expires_at = parse_http_date(v);
-                    }
-                }
-                "max-age" => max_age = val.and_then(|v| v.parse().ok()),
-                "secure" => secure = true,
-                "httponly" => http_only = true,
+            let mut parts = attr.splitn(2, '=').map(str::trim);
+            let key = parts.next().unwrap_or_default().to_ascii_lowercase();
+            match (key.as_str(), parts.next()) {
+                ("path", Some(path)) => cookie.path = path.to_string(),
+                ("expires", Some(date)) => cookie.expires_at = parse_http_date(date),
+                ("max-age", value) => max_age = value.and_then(|v| v.parse().ok()),
+                ("secure", _) => cookie.secure = true,
+                ("httponly", _) => cookie.http_only = true,
                 _ => {}
             }
         }
 
         // Max-Age takes precedence over Expires (RFC 6265 §5.3) once both are present.
         if let Some(secs) = max_age {
-            expires_at = Some(if secs <= 0 {
-                std::time::SystemTime::UNIX_EPOCH
+            cookie.expires_at = Some(if secs <= 0 {
+                UNIX_EPOCH
             } else {
-                std::time::SystemTime::now() + std::time::Duration::from_secs(secs as u64)
+                SystemTime::now() + Duration::from_secs(secs as u64)
             });
         }
 
-        let mut cookies = self.by_domain.get(&domain.to_string()).cloned().unwrap_or_default();
-        if expires_at.map(|t| t <= std::time::SystemTime::now()).unwrap_or(false) {
-            cookies.remove(&name);
+        let domain = domain.to_string();
+        let mut cookies = self.by_domain.get(&domain).cloned().unwrap_or_default();
+        if cookie.expires_at.is_some_and(|t| t <= SystemTime::now()) {
+            cookies.remove(name.trim());
         } else {
-            cookies.insert(name, StoredCookie { value, path, expires_at, secure, http_only });
+            cookies.insert(name.trim().to_string(), cookie);
         }
-        self.by_domain.put(domain.to_string(), cookies);
+        self.by_domain.put(domain, cookies);
     }
 
-    /// The `Cookie` header value to send for a request to `domain` at `request_path`, over a
-    /// (non-)secure connection — filters out expired cookies, path-mismatched cookies (§5.1.4),
-    /// and `Secure`-flagged cookies on a plain HTTP request.
+    /// Build the Cookie header for the given domain, path and transport.
     pub fn header_for(&self, domain: &str, request_path: &str, is_secure_request: bool) -> Option<String> {
         let map = self.by_domain.get(&domain.to_string())?;
-        let mut pairs: Vec<(&String, &StoredCookie)> = map
-            .iter()
-            .filter(|(_, c)| !c.is_expired())
+        let mut pairs: Vec<_> = map.iter()
+            .filter(|(_, c)| !c.is_expired() && (!c.secure || is_secure_request))
             .filter(|(_, c)| cookie_path_matches(&c.path, request_path))
-            .filter(|(_, c)| !c.secure || is_secure_request)
             .collect();
         if pairs.is_empty() {
             return None;
@@ -276,15 +208,13 @@ impl Default for ClientInner {
             follow_redirects: true,
             max_redirects: 10,
             retry: None,
-            // A peer that declares (or just streams) an endless body must not be able to make
-            // this client allocate without a bound. 64 MiB matches the transport client's
-            // default; a caller that really wants more says so.
+            // Bound all response framing modes, including streams with no declared length.
             max_response_bytes: 64 * 1024 * 1024,
         }
     }
 }
 
-/// One `multipart/form-data` field — reqwest's `crate::httpsrv::httpx::multipart::Part`.
+/// One multipart form field with optional filename and media type.
 pub struct Part {
     filename: Option<String>,
     content_type: Option<String>,
@@ -293,7 +223,7 @@ pub struct Part {
 
 impl Part {
     pub fn text(value: impl Into<String>) -> Self {
-        Part { filename: None, content_type: None, body: value.into().into_bytes() }
+        Self::bytes(value.into().into_bytes())
     }
 
     pub fn bytes(body: Vec<u8>) -> Self {
@@ -311,9 +241,7 @@ impl Part {
     }
 }
 
-/// A `multipart/form-data` body builder — reqwest's `crate::httpsrv::httpx::multipart::Form`. Encodes to a real,
-/// spec-shaped body (`--boundary`-delimited parts, `Content-Disposition`/`Content-Type` per
-/// part, terminating `--boundary--`) with no external dependency for the boundary token.
+/// A multipart body builder that generates a boundary and encodes each part's headers.
 pub struct Form {
     parts: Vec<(String, Part)>,
     boundary: String,
@@ -323,8 +251,8 @@ impl Form {
     pub fn new() -> Self {
         // A boundary just needs to be unlikely to collide with the body content -- 32 hex
         // chars from two splitmix64 draws seeded off the clock is plenty; no uuid dependency.
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
         let a = splitmix64(now);
@@ -346,11 +274,7 @@ impl Form {
         let mut body = Vec::new();
         for (name, part) in &self.parts {
             body.extend_from_slice(format!("--{}\r\n", self.boundary).as_bytes());
-            // A field name or filename is caller-supplied (often from a user's own file
-            // picker) and lands inside a header line: a raw CR/LF would end the part's header
-            // block early and inject a second part or header (CWE-93). Quote the way the HTML
-            // form-data encoding does - `"` becomes %22, CR %0D, LF %0A - so the value stays
-            // one header line and stays readable.
+            // Quote user-controlled names and filenames so they cannot split a header.
             let quote = |value: &str| -> String {
                 value
                     .replace('%', "%25")
@@ -419,20 +343,16 @@ impl RequestBuilder {
         self
     }
 
-    pub fn body_bytes(mut self, body: Vec<u8>) -> Self {
-        self.body = Some(body);
-        self
+    pub fn body_bytes(self, body: Vec<u8>) -> Self {
+        self.body(body)
     }
 
-    /// Set a `multipart/form-data` body from a `Form` — encodes and sets `Content-Type` with
-    /// the boundary in one step, matching reqwest's `RequestBuilder::multipart`.
-    pub fn multipart(mut self, form: Form) -> Self {
+    /// Encode the form and set its Content-Type with the matching boundary.
+    pub fn multipart(self, form: Form) -> Self {
         let (content_type, body) = form.encode();
         let content_type = HeaderValue::from_bytes(content_type)
             .expect("a multipart content type is a legal header value");
-        self.headers.insert(header::CONTENT_TYPE, content_type);
-        self.body = Some(body);
-        self
+        self.header(header::CONTENT_TYPE, content_type).body(body)
     }
 
     /// Override this request's retry policy (defaults to the client's, if any).
@@ -443,40 +363,28 @@ impl RequestBuilder {
 
     pub async fn send(self) -> Result<Response> {
         let uri = self.uri?;
-        let _span = std::marker::PhantomData::<()>;
-        let client = self.client.clone();
-        let method = self.method;
-        let headers = self.headers;
-        let body = self.body;
-        let policy = self.retry_override.or(client.inner.retry);
-        async move {
-            let attempts = policy.map(|r| r.max_attempts).unwrap_or(1);
-            let backoff = policy.map(|r| r.backoff).unwrap_or_default();
-            let mut last_err = None;
-            for attempt in 0..attempts {
-                match send_with_redirects(&client, method.clone(), uri.clone(), headers.clone(), body.clone()).await {
-                    Ok(resp) => {
-                        
-                        return Ok(resp);
-                    }
-                    Err(e) => {
-                        last_err = Some(e);
-                        if attempt + 1 < attempts {
-                            tokio::time::sleep(backoff).await;
-                        }
-                    }
-                }
+        let policy = self.retry_override.or(self.client.inner.retry)
+            .unwrap_or_else(|| RetryPolicy::new(1, Duration::ZERO));
+        let mut last_err = None;
+        for attempt in 0..policy.max_attempts {
+            if attempt > 0 {
+                tokio::time::sleep(policy.backoff).await;
             }
-            Err(last_err.expect("attempts >= 1, so the loop ran at least once"))
+            match send_with_redirects(
+                &self.client,
+                self.method.clone(),
+                uri.clone(),
+                self.headers.clone(),
+                self.body.clone(),
+            ).await {
+                Ok(response) => return Ok(response),
+                Err(error) => last_err = Some(error),
+            }
         }
-        .await
+        Err(last_err.expect("attempts >= 1, so the loop ran at least once"))
     }
 
-    /// Send without buffering the response body — `reqwest`'s `chunk()`/`bytes_stream()`
-    /// equivalent. A stated, honest scope reduction versus `send()`: no redirect-following, no
-    /// retry, no cookie jar (all three exist to make ONE logical request out of several
-    /// physical ones, which conflicts with handing the body stream to the caller mid-flight —
-    /// the caller gets the connection directly instead, no in-between logic).
+    /// Stream one response without redirects, retries or cookie storage.
     pub async fn send_streaming(self) -> Result<StreamingResponse> {
         let uri = self.uri?;
         let max = self.client.inner.max_response_bytes;
@@ -505,16 +413,16 @@ async fn send_with_redirects(
             }
         }
 
-        let (stream, was_pooled) = connect(&uri, &client.inner.resolve_overrides).await?;
-        let mut result = send_request(stream, method.clone(), &uri, headers.clone(), body.clone(), max).await;
-        if was_pooled && result.is_err() {
-            // A pooled connection's first write/read failing is expected, not exceptional —
-            // see `connect`'s own doc for the three real ways this happens. Retry exactly once
-            // on a guaranteed-fresh connection before giving up.
-            let fresh = connect_fresh(&uri, &client.inner.resolve_overrides).await?;
-            result = send_request(fresh, method.clone(), &uri, headers.clone(), body.clone(), max).await;
-        }
-        let resp = result?;
+        let resolve = &client.inner.resolve_overrides;
+        let (stream, was_pooled) = connect(&uri, resolve).await?;
+        let send = |stream| {
+            send_request(stream, method.clone(), &uri, headers.clone(), body.clone(), max)
+        };
+        let resp = match send(stream).await {
+            // An idle connection may be stale. Retry it once on a fresh socket.
+            Err(_) if was_pooled => send(connect_fresh(&uri, resolve).await?).await?,
+            result => result?,
+        };
 
         if let Some(domain) = uri.host() {
             let mut jar = client.inner.cookies.lock().unwrap();
@@ -532,19 +440,14 @@ async fn send_with_redirects(
             return Ok(resp);
         };
         let next_uri = resolve_redirect_uri(&uri, location)?;
-        // A redirect to a different origin must not carry the credentials that were meant for
-        // this one (CWE-201): an Authorization or Cookie header copied across hosts leaks the
-        // first origin's authority to whoever the second names. The cookie jar below still
-        // adds back only what the NEW origin is allowed to see.
+        // Strip authorization and cookies before crossing origins (CWE-201).
         if !same_origin(&uri, &next_uri) {
             headers = headers_without(
                 headers,
                 &[header::AUTHORIZATION, header::COOKIE, "proxy-authorization"],
             );
         }
-        // 303 always becomes a bodyless GET; 301/302 do the same ONLY for a POST original (the
-        // legacy browser behavior every HTTP client, reqwest included, still follows); 307/308
-        // preserve the method and body exactly.
+        // 303 always becomes GET. Only POST changes on 301/302. Preserve 307/308.
         let status = resp.status().as_u16();
         if status == 303 || ((status == 301 || status == 302) && method == Method::POST) {
             method = Method::GET;
@@ -555,66 +458,39 @@ async fn send_with_redirects(
     Err(Error::Http(format!("too many redirects (> {})", client.inner.max_redirects)))
 }
 
-/// Whether two URIs name the same origin (scheme, host, effective port) - the boundary a
-/// redirect may not carry credentials across.
+/// Compare scheme, case-insensitive host and effective port.
 fn same_origin(a: &Uri, b: &Uri) -> bool {
-    fn parts(uri: &Uri) -> (Option<&str>, Option<&str>, u16) {
-        let scheme = uri.scheme_str();
-        let port = uri.port_u16().unwrap_or(match scheme {
-            Some("https") => 443,
-            _ => 80,
-        });
-        (scheme, uri.host(), port)
-    }
-    let (a_scheme, a_host, a_port) = parts(a);
-    let (b_scheme, b_host, b_port) = parts(b);
-    a_scheme == b_scheme
-        && a_host.map(str::to_ascii_lowercase) == b_host.map(str::to_ascii_lowercase)
-        && a_port == b_port
+    let default_port = if a.scheme_str() == Some("https") { 443 } else { 80 };
+    a.scheme_str() == b.scheme_str()
+        && a.host().map(str::to_ascii_lowercase) == b.host().map(str::to_ascii_lowercase)
+        && a.port_u16().unwrap_or(default_port) == b.port_u16().unwrap_or(default_port)
 }
 
-/// A copy of `headers` without the named ones. Rebuilt rather than removed in place so it needs
-/// no removal API on `HeaderMap`; a name that does not re-parse is dropped (it could not have
-/// come from a `HeaderMap` in the first place).
-fn headers_without(headers: HeaderMap, drop: &[&str]) -> HeaderMap {
-    let kept: Vec<(HeaderName, HeaderValue)> = headers
-        .iter()
-        .filter(|(name, _)| !drop.iter().any(|d| name.eq_ignore_ascii_case(d)))
-        .filter_map(|(name, value)| {
-            name.parse::<HeaderName>().ok().map(|name| (name, value.clone()))
-        })
-        .collect();
-    let mut out = HeaderMap::new();
-    for (name, value) in kept {
-        out.append(name, value);
+fn headers_without(mut headers: HeaderMap, drop: &[&str]) -> HeaderMap {
+    for name in drop {
+        headers.remove(name);
     }
-    out
+    headers
 }
 
 fn resolve_redirect_uri(base: &Uri, location: &str) -> Result<Uri> {
     if location.starts_with("http://") || location.starts_with("https://") {
         return parse_uri(location);
     }
-    // A relative Location (path-absolute, e.g. "/next") -- rebuild against the base's own
-    // scheme/host/port, since bedrock's Uri has no separate "resolve against base" op.
     let scheme = base.scheme_str().unwrap_or("http");
-    let host = base.host().unwrap_or_default();
-    let authority = match base.port_u16() {
-        Some(p) => format!("{host}:{p}"),
-        None => host.to_string(),
-    };
+    let authority = crate::send::authority(base);
     let path = if location.starts_with('/') { location.to_string() } else { format!("/{location}") };
     parse_uri(&format!("{scheme}://{authority}{path}"))
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Client {
     inner: Arc<ClientInner>,
 }
 
 impl Client {
     pub fn new() -> Self {
-        Client { inner: Arc::new(ClientInner::default()) }
+        Self::default()
     }
 
     pub fn builder() -> ClientBuilder {
@@ -654,12 +530,6 @@ impl Client {
             client: self.clone(),
             retry_override: None,
         }
-    }
-}
-
-impl Default for Client {
-    fn default() -> Self {
-        Client::new()
     }
 }
 
