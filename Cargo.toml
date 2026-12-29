@@ -1,5 +1,7 @@
 [workspace]
 resolver = "2"
+# Independent auth leaf must build without the native HTTP workspace.
+exclude = ["crates/servelet-operator-token"]
 members = [
     "crates/servelet-client",
     "crates/servelet-cookie",

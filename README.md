@@ -50,3 +50,10 @@ The moved code comes from an earlier Webfold HTTP server. Protocol behaviour fol
 ## Security contact
 
 Report vulnerabilities privately through GitHub's "Report a vulnerability" form on this repository. See [`SECURITY.md`](SECURITY.md). Do not open a public issue.
+
+### Independent operator-only services
+
+[servelet-operator-token](crates/servelet-operator-token/README.md) is a
+standalone no-std bearer admission leaf shared by independent native/Worker
+services. It does not replace or implement hosted user identity, tenancy,
+sessions or policy.
